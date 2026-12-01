@@ -17,10 +17,14 @@ VERSION="$(cat VERSION)"
 
 die() { echo "Error: $*" >&2; exit 1; }
 # hw.optional.arm64, not uname: a Terminal running under Rosetta reports x86_64 on an M-series Mac
-[[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == "1" ]] || die "SemSearch needs an Apple silicon Mac (M1 or newer)."
-[[ "$(uname -m)" == "arm64" ]] || die "This Terminal runs under Rosetta (Intel mode). Open a normal Terminal window and run this again."
-# onnxruntime and PyTorch ship for macOS 14 and later only
-(( ${$(sw_vers -productVersion)%%.*} >= 14 )) || die "SemSearch needs macOS 14 (Sonoma) or later; this Mac has $(sw_vers -productVersion)."
+INTEL=""
+if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == "1" ]]; then
+  [[ "$(uname -m)" == "arm64" ]] || die "This Terminal runs under Rosetta (Intel mode). Open a normal Terminal window and run this again."
+else
+  INTEL=1  # works, but without PyTorch (no Intel builds since 2.2) and indexing is slow
+fi
+# onnxruntime ships for macOS 13 and later (the last Intel build too); PyTorch for 14 and later
+(( ${$(sw_vers -productVersion)%%.*} >= 13 )) || die "SemSearch needs macOS 13 (Ventura) or later; this Mac has $(sw_vers -productVersion)."
 # Without the Command Line Tools, /usr/bin/swiftc is only a stub that offers to install them
 have_swiftc() { xcode-select -p >/dev/null 2>&1 && xcrun --find swiftc >/dev/null 2>&1; }
 if [[ -f prebuilt/VERSION && "$(cat prebuilt/VERSION)" == "$VERSION" ]]; then
@@ -35,8 +39,10 @@ if [[ -d "$APP" ]]; then
   [[ "$existing" == "$LABEL" ]] || die "$APP exists and is not SemSearch ($existing). Move it away or set SEMSEARCH_APP."
 fi
 
-# Python 3.11-3.14: the versions every pinned package has wheels for (3.15 has none yet)
-supported() { "$1" -c 'import sys; sys.exit(not (3, 11) <= sys.version_info[:2] <= (3, 14))' 2>/dev/null; }
+# Python 3.11-3.14: the versions every pinned package has wheels for (3.15 has none yet);
+# on Intel 3.11-3.13 (the last Intel onnxruntime has no 3.14 build)
+PYMAX=14; [[ -n "$INTEL" ]] && PYMAX=13
+supported() { "$1" -c "import sys; sys.exit(not (3, 11) <= sys.version_info[:2] <= (3, $PYMAX))" 2>/dev/null; }
 REBUILD=""
 if [[ -e .venv/bin/python ]] && ! supported .venv/bin/python; then
   echo "Rebuilding .venv: it uses $(.venv/bin/python --version 2>&1), which SemSearch does not support."
@@ -61,7 +67,7 @@ if [[ -n "$REBUILD" || ! -x .venv/bin/python ]]; then
     # Newer uv refuses to replace an environment unless asked; older uv has no --clear flag
     UV_VENV_CLEAR=1 uv venv -q -p 3.12 "$VENV"
   else
-    die "Python 3.11 to 3.14 is needed (python3 here is $(python3 --version 2>&1)). Install one with: brew install python@3.13"
+    die "Python 3.11 to 3.$PYMAX is needed (python3 here is $(python3 --version 2>&1)). Install one with: brew install python@3.13"
   fi
 fi
 # PyTorch only when the config asks for it ("embed_backend": "torch", or a reranker on this Mac).
@@ -92,6 +98,9 @@ if "embed_backend" not in cfg and os.path.exists(os.path.join(data, "index.db"))
 print("requirements.txt" if cfg.get("embed_backend") == "torch" or cfg.get("reranker") else "requirements-onnx.txt")
 PY
 )"
+if [[ -n "$INTEL" && "$REQS" == requirements.txt ]]; then
+  die "PyTorch has no builds for Intel Macs. Remove \"embed_backend\": \"torch\" and \"reranker\" from ${SEMSEARCH_DATA:-$HOME/.semsearch}/config.json and run this again."
+fi
 echo "Installing Python packages ($REQS)…"
 if command -v uv >/dev/null; then
   uv pip install -q -p .venv/bin/python -r "$REQS"
@@ -126,7 +135,7 @@ cat > "$BUILD/SemSearch.app/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>1</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>SemSearchRepo</key><string></string>
   <key>NSDocumentsFolderUsageDescription</key><string>Build a local search index. Nothing leaves this Mac.</string>

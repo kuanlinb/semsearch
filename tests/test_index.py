@@ -586,3 +586,74 @@ def test_one_refused_image_does_not_stop_image_search(index_env, monkeypatch):
     stored = dict(db.execute("SELECT f.name, length(v.vec) FROM image_vecs v JOIN files f ON f.id=v.file_id"))
     db.close()
     assert stored.get("a.png") == 0 and stored.get("b.png") and stored.get("c.png")
+
+
+def _text_chunks(name):
+    db = sqlite3.connect(config.DB_PATH)
+    n = db.execute("SELECT count(*) FROM chunks c JOIN files f ON f.id=c.file_id "
+                   "WHERE c.kind=1 AND f.name=?", (name,)).fetchone()[0]
+    db.close()
+    return n
+
+
+def test_names_only_taken_away_again_reads_the_text_again(index_env):
+    indexer.run(workers=1)
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") == 0
+    _write_config(names_only_roots=[])
+    for _ in range(2):  # the cleanup after one full scan queues it, the next run reads it
+        indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") > 0
+
+
+def test_files_first_seen_under_names_only_are_read_once_it_is_lifted(index_env):
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") == 0
+    _write_config(names_only_roots=[])
+    for _ in range(2):
+        indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") > 0
+
+
+def test_names_only_also_drops_image_vectors(index_env, monkeypatch):
+    from semsearch import imagevec
+    (index_env / "home" / "living_room.png").write_bytes(b"x")
+    _write_config(image_search=True)
+    monkeypatch.setattr(imagevec, "available", lambda: True)
+    monkeypatch.setattr(imagevec, "image_vector", lambda path: np.ones(4, np.float32))
+    indexer.run(workers=1)
+    q = "SELECT count(*) FROM image_vecs v JOIN files f ON f.id=v.file_id WHERE f.name='living_room.png'"
+    db = sqlite3.connect(config.DB_PATH)
+    assert db.execute(q).fetchone()[0] == 1
+    db.close()
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)
+    db = sqlite3.connect(config.DB_PATH)
+    assert db.execute(q).fetchone()[0] == 0, "found by what the photo shows, in a names-only folder"
+    db.close()
+
+
+def test_names_only_cleanup_runs_even_when_removals_are_held_back(index_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(indexer, "MASS_REMOVAL_MIN", 1)
+    for i in range(6):  # most of the index is outside the new roots
+        (index_env / "finance" / f"receipt_{i}.txt").write_text("Receipt for a purchase. " * 3)
+    indexer.run(workers=1)
+    # A typo in roots holds back removals; the new names-only folder must lose its text anyway
+    _write_config(roots=[str(index_env / "home"), str(tmp_path / "Documnets")],
+                  names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)
+    assert "bank_statement_2026.txt" in names(), "removals held back"
+    assert _text_chunks("kitchen_renovation_plan.md") == 0
+
+
+def test_latest_alone_lists_the_newest_files(index_env):
+    import time as _t
+    os.utime(index_env / "finance" / "bank_statement_2026.txt", (_t.time() - 86400,) * 2)
+    os.utime(index_env / "home" / "kitchen_renovation_plan.md", (_t.time() - 10 * 86400,) * 2)
+    indexer.run(workers=1)
+    s = Searcher()
+    for q in ["latest files", "最新的檔案", "newest documents"]:
+        got = [r["name"] for r in s.search(q, n=5, group=False)["results"]]
+        assert got[:2] == ["bank_statement_2026.txt", "kitchen_renovation_plan.md"], (q, got)

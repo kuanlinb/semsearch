@@ -32,9 +32,11 @@ on your Mac: your files and searches never leave it.
 
 ## Install
 
-**You need** a Mac with Apple silicon (M1 or newer), macOS 14 (Sonoma) or later, and about 2 GB of free space.
+**You need** a Mac with Apple silicon (M1 or newer) and macOS 14 (Sonoma) or later, and about 2 GB of free space.
+Intel Macs with macOS 13 (Ventura) or later work too, but building the index takes several times
+longer, and the optional PyTorch features (`"embed_backend": "torch"`, the reranker) are not available there.
 
-**With [Homebrew](https://brew.sh)** (one line; no Xcode tools needed on macOS 15 or later):
+**With [Homebrew](https://brew.sh)** (one line; no Xcode tools needed on Apple silicon with macOS 15 or later):
 
 ```bash
 brew install kuanlinb/tap/semsearch && semsearch-install

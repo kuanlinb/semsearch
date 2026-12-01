@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.8 (2026-12-01)
+
+- **Intel Macs are supported** (macOS 13 Ventura or later). They use the last ONNX Runtime
+  built for Intel (1.23.2), which runs the same model; indexing is several times slower than
+  on Apple silicon, and PyTorch features (`"embed_backend": "torch"`, the reranker) are not
+  available. The app and helpers now also run on macOS 13.
+- **"Latest files" / 「最新的檔案」 alone lists the newest files**; it returned nothing.
+- **`names_only_roots` changes take full effect**: a folder added there also loses its image
+  vectors and queued OCR (photos were still found by what they show), the cleanup runs even
+  when a mistyped `roots` holds back removals, and taking a folder out of `names_only_roots`
+  reads its documents again (they stayed names-only until they changed).
+- **The app only talks to a service that says it belongs to this account**: an older
+  SemSearch of another account on the same port, or another program, is no longer sent
+  queries.
+
 ## 0.1.7 (2026-11-10)
 
 The less common problems found in the same review as 0.1.6.

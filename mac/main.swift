@@ -1107,10 +1107,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if resp != nil {  // a service is already running (503 while starting counts)
                 // ...but it may be another account's on the same Mac (the port is shared by all
                 // users): then never send it a query or show its files
-                if let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let uid = j["uid"] as? Int {
-                    self.foreignService = uid != Int(getuid())
-                }
+                // A service that does not say whose it is (SemSearch before 0.1.7 still runs as
+                // another account, or a different program) is not ours either
+                let j = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                self.foreignService = (j?["uid"] as? Int) != Int(getuid())
                 self.misses = 0
                 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { self.startServer() }
                 return

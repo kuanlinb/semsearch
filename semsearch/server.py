@@ -103,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         if searcher is None and u.path in ("/search", "/status"):
-            self._send(503, {"error": "starting up, try again in a few seconds"})
+            self._send(503, {"error": "starting up, try again in a few seconds", "uid": os.getuid()})
             return
         if u.path == "/search":
             q = qs.get("q", [""])[0]

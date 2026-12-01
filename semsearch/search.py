@@ -680,6 +680,9 @@ class Searcher:
             named = {f for f, c, _ in self.names.match([kw_q]) if c} if kw_q else set()
             fused = {f: 1.0 / (RRF_K + r) + (1.0 / RRF_K if f in named else 0.0)
                      for r, f in enumerate(self.names.newest_of(want_types))}
+        if not fused and prefer_newest and not sem_q and not cond:
+            # Only "最新的" / "latest" and words like "檔案" / "files": the newest files
+            fused = {f: 1.0 / (RRF_K + r) for r, f in enumerate(self.names.newest_files())}
         if want_types and ".app" in want_types:
             # Explicitly asked for an app: list apps only, re-ranking all of them by name
             app_scores = self._app_vector(q)
@@ -902,6 +905,12 @@ class _NameIndex:
         fids = [f for f, (ext, is_dir) in self.kind.items()
                 if ("<dir>" if is_dir else ext) in types and ext != ".app"]
         return sorted(fids, key=self.mtime_of, reverse=True)[:n]
+
+    def newest_files(self, n=500):
+        """The n most recently modified files (no folders or apps)."""
+        import heapq
+        fids = [f for f, (ext, is_dir) in self.kind.items() if not is_dir and ext != ".app"]
+        return heapq.nlargest(n, fids, key=self.mtime_of)
 
     def types(self, fids):
         return [(f, *self.kind.get(f, ("", 0))) for f in fids]

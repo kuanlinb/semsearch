@@ -50,3 +50,46 @@ jobs:
         run: |
           SEMSEARCH_APP="$RUNNER_TEMP/SemSearch.app" SEMSEARCH_SKIP_AGENT=1 ./uninstall.sh
           test ! -e "$RUNNER_TEMP/SemSearch.app"
+
+  intel:
+    runs-on: macos-15-intel   # an Intel Mac: the last ONNX Runtime built for Intel, no PyTorch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (test mode)
+        run: SEMSEARCH_APP="$RUNNER_TEMP/SemSearch.app" SEMSEARCH_SKIP_AGENT=1 ./install.sh
+      - name: Check it is an Intel build
+        run: |
+          file "$RUNNER_TEMP/SemSearch.app/Contents/MacOS/SemSearch" | grep -q x86_64
+          file bin/semsearch-ocr | grep -q x86_64
+          .venv/bin/python -c "import onnxruntime, platform; assert platform.machine() == 'x86_64'; print(onnxruntime.__version__)"
+          ! .venv/bin/python -c "import torch" 2>/dev/null
+      - name: Run tests (tiny fake embedding model)
+        env:
+          SEMSEARCH_DEVICE: cpu
+        run: |
+          .venv/bin/pip install -q pytest pillow==13.0.0
+          .venv/bin/python -m pytest -q tests
+      - name: The real model on Intel (download, index, search)
+        run: |
+          d="$RUNNER_TEMP/real" && mkdir -p "$d/docs" "$d/data"
+          echo "十二月去京都旅行的行程：清水寺、嵐山、伏見稻荷。" > "$d/docs/travel.txt"
+          echo "Vet appointment for Mochi the cat: vaccination booster next Tuesday." > "$d/docs/cat_notes.txt"
+          echo "2025 income tax filing checklist: salary statement, donation receipts." > "$d/docs/tax.md"
+          echo "{\"roots\": [\"$d/docs\"], \"names_only_roots\": [], \"hot_roots\": []}" > "$d/data/config.json"
+          export SEMSEARCH_DATA="$d/data" SEMSEARCH_MODELS="$d/models"
+          .venv/bin/python -m semsearch.indexer --workers 1
+          .venv/bin/python - <<'PY'
+          from semsearch.search import Searcher
+          s = Searcher()
+          for q, want in [("日本旅遊計畫", "travel.txt"), ("pet doctor visit", "cat_notes.txt"), ("報稅要準備的文件", "tax.md")]:
+              got = [r["name"] for r in s.search(q, n=3, group=False)["results"]]
+              print(q, got)
+              assert got and got[0] == want, (q, got)
+          PY
+      - name: Uninstall (test mode)
+        run: |
+          SEMSEARCH_APP="$RUNNER_TEMP/SemSearch.app" SEMSEARCH_SKIP_AGENT=1 ./uninstall.sh
+          test ! -e "$RUNNER_TEMP/SemSearch.app"

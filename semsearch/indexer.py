@@ -519,10 +519,11 @@ def _purge_out_of_scope(db, cfg, failed):
     out = [(fid, since) for fid, path, since in rows if not in_roots(path) and not in_failed(path)]
     if len(out) >= MASS_REMOVAL_MIN and len(out) > MASS_REMOVAL * len(rows):
         # Most of the index outside every root is more likely a mistyped "roots" than a real
-        # change: keep it all (an index rebuilt from scratch with --full drops it on purpose)
+        # change: keep it all (an index rebuilt from scratch with --full drops it on purpose).
+        # The names_only_roots cleanup below still runs: it only takes text away.
         log(f"{len(out)} of {len(rows)} entries are outside the folders to index; keeping them "
             "(check roots in config.json; run the indexer with --full to start over)")
-        return 0
+        out = []
     gone = [fid for fid, since in out if since and now - since >= MASS_REMOVAL_WAIT]
     fresh = [fid for fid, since in out if not since]
     for i in range(0, len(fresh), 900):
@@ -535,19 +536,32 @@ def _purge_out_of_scope(db, cfg, failed):
     names_only = cfg["names_only_roots"]
     dropped = 0
     if names_only:
-        rows = db.execute("SELECT DISTINCT f.id, f.path FROM files f JOIN chunks c ON c.file_id = f.id "
-                          "WHERE c.kind=1").fetchall()
+        # Text, image vectors and queued OCR of files under names_only_roots (added there later).
+        # content_done=2 marks them, so taking the folder out of names_only_roots reads them again
+        rows = db.execute("SELECT id, path FROM files WHERE content_done != 2 AND (ocr_state = 1 "
+                          "OR id IN (SELECT file_id FROM chunks WHERE kind=1) "
+                          "OR id IN (SELECT file_id FROM image_vecs))").fetchall()
         ids = [fid for fid, path in rows if _under(path, names_only)]
         for i in range(0, len(ids), 900):
             part = ids[i:i + 900]
             q = ",".join("?" * len(part))
             cids = [r[0] for r in db.execute(f"SELECT id FROM chunks WHERE kind=1 AND file_id IN ({q})", part)]
             _delete_chunks(db, cids)
-            db.execute(f"UPDATE files SET content_done=1, ocr_state=0 WHERE id IN ({q})", part)
+            db.execute(f"DELETE FROM image_vecs WHERE file_id IN ({q})", part)
+            db.execute(f"UPDATE files SET content_done=2, ocr_state=0 WHERE id IN ({q})", part)
         dropped = len(ids)
         if dropped:
             log(f"names only: dropped the text of {dropped} files under names_only_roots")
-    return len(gone) + dropped
+    # Files kept to names only that are no longer under names_only_roots: read them again
+    rows = db.execute("SELECT id, path, ext, size, dataless FROM files WHERE content_done=2").fetchall()
+    back = [r for r in rows if not _under(r[1], names_only)]
+    for fid, path, ext, size, dataless in back:
+        db.execute("UPDATE files SET content_done=?, content_tries=0, ocr_state=? WHERE id=?",
+                   (0 if ext in config.CONTENT_EXT and not dataless else 1,
+                    1 if ext in config.IMAGE_EXT and size <= config.OCR_MAX_BYTES and not dataless else 0, fid))
+    if back:
+        log(f"names only: {len(back)} files are no longer under names_only_roots; reading them again")
+    return len(gone) + dropped + len(back)
 
 
 def _delete_chunks(db, cids):
@@ -776,8 +790,8 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
                 drop_chunks(k[0])
                 db.execute("DELETE FROM files WHERE id=?", (k[0],))
             ext = p.suffix.lower()
-            wants_content = (not is_dir and not dataless and ext in config.CONTENT_EXT
-                             and not any(path.startswith(r.rstrip("/") + "/") for r in names_only))
+            kept_out = not is_dir and _under(path, names_only)  # names only, for now
+            wants_content = (not is_dir and not dataless and ext in config.CONTENT_EXT and not kept_out)
             name = p.name
             local = apps.get(path)
             if local and local != p.stem:
@@ -788,7 +802,7 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
                 "INSERT INTO files(path,name,parent,ext,size,mtime,is_dir,dataless,note,seen,"
                 "content_done,ocr_state,src) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (path, name, str(p.parent), ext, 0 if is_dir else st.st_size,
-                 st.st_mtime, int(is_dir), dataless, note, scan_id, 0 if wants_content else 1,
+                 st.st_mtime, int(is_dir), dataless, note, scan_id, 0 if wants_content else 2 if kept_out else 1,
                  1 if wants_ocr else 0, "" if is_dir else conditions.read_source(path)))
             text = name_text(path, is_dir, note)
             if local:
