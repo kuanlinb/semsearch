@@ -30,6 +30,7 @@ Spotlight 要記得檔名裡的字才找得到。SemSearch 看得懂意思，就
 
 **需要**：M1 以後的 Mac（Apple 晶片）、macOS 14（Sonoma）以上、約 2 GB 空間。
 Intel 的 Mac 搭配 macOS 13（Ventura）以上也能用，但建索引會慢好幾倍，也不能用需要 PyTorch 的選用功能（`"embed_backend": "torch"`、重新排序）。
+Intel 的 Mac 請用下面的「從原始碼安裝」，並先裝好 Python 3.11 到 3.13，例如從 [python.org](https://www.python.org/downloads/macos/) 下載；Homebrew 已經不提供 Intel Mac 的 Python。
 
 **用 [Homebrew](https://brew.sh) 安裝**（一行；Apple 晶片加 macOS 15 以上不用裝 Xcode 工具）：
 

@@ -35,6 +35,8 @@ on your Mac: your files and searches never leave it.
 **You need** a Mac with Apple silicon (M1 or newer) and macOS 14 (Sonoma) or later, and about 2 GB of free space.
 Intel Macs with macOS 13 (Ventura) or later work too, but building the index takes several times
 longer, and the optional PyTorch features (`"embed_backend": "torch"`, the reranker) are not available there.
+On an Intel Mac, install from source (below) with Python 3.11 to 3.13, e.g. from
+[python.org](https://www.python.org/downloads/macos/); Homebrew no longer has Python builds for Intel Macs.
 
 **With [Homebrew](https://brew.sh)** (one line; no Xcode tools needed on Apple silicon with macOS 15 or later):
 

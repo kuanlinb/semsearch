@@ -67,6 +67,9 @@ if [[ -n "$REBUILD" || ! -x .venv/bin/python ]]; then
     # Newer uv refuses to replace an environment unless asked; older uv has no --clear flag
     UV_VENV_CLEAR=1 uv venv -q -p 3.12 "$VENV"
   else
+    if [[ -n "$INTEL" ]]; then
+      die "Python 3.11 to 3.13 is needed (python3 here is $(python3 --version 2>&1)). Install Python 3.13 from https://www.python.org/downloads/macos/ and run this again."
+    fi
     die "Python 3.11 to 3.$PYMAX is needed (python3 here is $(python3 --version 2>&1)). Install one with: brew install python@3.13"
   fi
 fi
