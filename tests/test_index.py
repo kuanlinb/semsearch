@@ -700,3 +700,29 @@ def test_latest_files_stay_in_date_order_and_respect_the_type(index_env, monkeyp
     assert got.index("new.png") < got.index("older.pdf") < got.index("oldest.pdf"), got
     got = [r["name"] for r in s.search("latest files", n=10, group=False, kind="pdf")["results"]]
     assert got == ["older.pdf", "oldest.pdf"], got
+
+
+def test_a_folder_taken_out_of_names_only_under_0_1_7_gets_its_text_back(index_env):
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)
+    db = sqlite3.connect(config.DB_PATH)  # 0.1.7: no mark, and no one-time recovery yet
+    db.execute("UPDATE files SET content_done=1 WHERE content_done=2")
+    db.execute("DELETE FROM meta WHERE k='names_only_marks'")
+    db.commit()
+    db.close()
+    _write_config(names_only_roots=[])
+    for _ in range(2):
+        indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") > 0
+
+
+def test_queued_documents_are_not_read_once_their_folder_is_names_only(index_env):
+    indexer.run(workers=1)
+    db = sqlite3.connect(config.DB_PATH)  # queued, then the folder became names-only
+    indexer._delete_chunks(db, [r[0] for r in db.execute("SELECT id FROM chunks WHERE kind=1")])
+    db.execute("UPDATE files SET content_done=0 WHERE is_dir=0")
+    db.commit()
+    db.close()
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1, quick=True)
+    assert _text_chunks("kitchen_renovation_plan.md") == 0

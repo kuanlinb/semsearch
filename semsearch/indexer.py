@@ -377,6 +377,7 @@ def run_ocr(db, cfg, ctx, pending, flush, bump, progress, names_only):
         db.execute("INSERT OR REPLACE INTO meta VALUES('ocr_init', '1')")
         db.commit()
     rows = db.execute("SELECT id, path, name, mtime FROM files WHERE ocr_state=1 AND dataless=0").fetchall()
+    rows = [r for r in rows if not _under(r[1], names_only)]  # added there since it was queued
     if not rows:
         return
     hot = cfg["hot_roots"]
@@ -553,6 +554,15 @@ def _purge_out_of_scope(db, cfg, failed):
         dropped = len(ids)
         if dropped:
             log(f"names only: dropped the text of {dropped} files under names_only_roots")
+    if not db.execute("SELECT v FROM meta WHERE k='names_only_marks'").fetchone():
+        q = ",".join("?" * len(config.CONTENT_EXT))
+        rows = db.execute(f"SELECT id, path FROM files WHERE content_done=1 AND is_dir=0 AND dataless=0 "
+                          f"AND ext IN ({q}) AND id NOT IN (SELECT file_id FROM chunks WHERE kind=1)",
+                          list(config.CONTENT_EXT)).fetchall()
+        inside = _under_any(names_only) if names_only else (lambda path: False)
+        db.executemany("UPDATE files SET content_done=?, content_tries=0 WHERE id=?",
+                       [(2 if inside(path) else 0, fid) for fid, path in rows])
+        db.execute("INSERT OR REPLACE INTO meta VALUES('names_only_marks', '1')")
     # Files kept to names only that are no longer under names_only_roots: read them again
     rows = db.execute("SELECT id, path, ext, size, dataless FROM files WHERE content_done=2").fetchall()
     inside = _under_any(names_only) if names_only else (lambda path: False)
@@ -848,6 +858,7 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
     # At most 3 attempts per document, so one broken PDF can't block every future run.
     rows = db.execute("SELECT id, path, ext, size, name FROM files "
                       "WHERE content_done=0 AND content_tries < 3 AND dataless=0").fetchall()
+    rows = [r for r in rows if not _under(r[1], names_only)]  # added there since it was queued
     log("documents to read:", len(rows))
     t1 = time.time()
     batch = 100

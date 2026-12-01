@@ -11,7 +11,9 @@
 - **`names_only_roots` changes take full effect**: a folder added there also loses its image
   vectors and queued OCR (photos were still found by what they show), the cleanup runs even
   when a mistyped `roots` holds back removals, and taking a folder out of `names_only_roots`
-  reads its documents again (they stayed names-only until they changed).
+  reads its documents again (they stayed names-only until they changed; folders taken out
+  under 0.1.7 are read again once). Queued OCR and document reading skip a folder as soon as
+  it is added to `names_only_roots`.
 - **The app only talks to a service that says it belongs to this account**: an older
   SemSearch of another account on the same port, or another program, is no longer sent
   queries.
