@@ -657,3 +657,46 @@ def test_latest_alone_lists_the_newest_files(index_env):
     for q in ["latest files", "最新的檔案", "newest documents"]:
         got = [r["name"] for r in s.search(q, n=5, group=False)["results"]]
         assert got[:2] == ["bank_statement_2026.txt", "kitchen_renovation_plan.md"], (q, got)
+
+
+def test_names_only_files_from_before_0_1_8_are_read_once_it_is_lifted(index_env):
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)
+    db = sqlite3.connect(config.DB_PATH)  # how 0.1.7 left them: done, no text, no mark
+    db.execute("UPDATE files SET content_done=1 WHERE content_done=2")
+    db.commit()
+    db.close()
+    _write_config(names_only_roots=[])
+    indexer.run(workers=1)
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)  # marks them
+    _write_config(names_only_roots=[])
+    for _ in range(2):
+        indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") > 0
+
+
+def test_apps_under_names_only_get_no_description(index_env, monkeypatch):
+    from semsearch import apps as appinfo
+    (index_env / "home" / "Notes Helper.app").mkdir()
+    monkeypatch.setattr(appinfo, "describe", lambda path: "take notes and keep lists")
+    _write_config(names_only_roots=[str(index_env / "home")])
+    indexer.run(workers=1)
+    assert _text_chunks("Notes Helper.app") == 0
+
+
+def test_latest_files_stay_in_date_order_and_respect_the_type(index_env, monkeypatch):
+    import time as _t
+    for i, name in enumerate(["new.png", "older.pdf", "oldest.pdf"]):
+        p = index_env / name
+        p.write_bytes(b"x")
+        os.utime(p, (_t.time() - (i + 1) * 3600,) * 2)
+    indexer.run(workers=1)
+    s = Searcher()
+    # a file opened often must not jump the date order of a date list
+    monkeypatch.setattr(s, "_usage_boost", lambda fused, q: fused.update(
+        {f: v + 100 for f, v in fused.items() if s.names.mtime_of(f) < _t.time() - 2.5 * 3600}))
+    got = [r["name"] for r in s.search("latest files", n=10, group=False)["results"]]
+    assert got.index("new.png") < got.index("older.pdf") < got.index("oldest.pdf"), got
+    got = [r["name"] for r in s.search("latest files", n=10, group=False, kind="pdf")["results"]]
+    assert got == ["older.pdf", "oldest.pdf"], got

@@ -680,9 +680,10 @@ class Searcher:
             named = {f for f, c, _ in self.names.match([kw_q]) if c} if kw_q else set()
             fused = {f: 1.0 / (RRF_K + r) + (1.0 / RRF_K if f in named else 0.0)
                      for r, f in enumerate(self.names.newest_of(want_types))}
-        if not fused and prefer_newest and not sem_q and not cond:
-            # Only "最新的" / "latest" and words like "檔案" / "files": the newest files
-            fused = {f: 1.0 / (RRF_K + r) for r, f in enumerate(self.names.newest_files())}
+        by_date = not fused and prefer_newest and not sem_q and not cond
+        if by_date:
+            # Only "最新的" / "latest" and words like "檔案" / "files": the newest files, by date
+            fused = {f: 1.0 / (RRF_K + r) for r, f in enumerate(self.names.newest_files(kind=kind))}
         if want_types and ".app" in want_types:
             # Explicitly asked for an app: list apps only, re-ranking all of them by name
             app_scores = self._app_vector(q)
@@ -706,12 +707,13 @@ class Searcher:
             top = sorted((f for f in fused if fused[f] >= 0.75 * best), key=lambda f: -fused[f])[:30]
             for r, f in enumerate(sorted(top, key=self.names.mtime_of, reverse=True)):
                 fused[f] = best + 1.0 - r * 1e-3
-        self._usage_boost(fused, q)
+        if not by_date:
+            self._usage_boost(fused, q)
         if kind in KINDS:  # filter before reranking, so the reranker only spends time on matching files
             fused = {f: fused[f] for f, ext, is_dir in self.names.types(list(fused)) if kind_ok(kind, ext, is_dir)}
         order = sorted(fused, key=lambda f: -fused[f])
         reranked, rel = False, {}
-        if rerank and (self.reranker or self.remote) and order:
+        if rerank and (self.reranker or self.remote) and order and not by_date:
             order, reranked, rel = self._rerank(db, sem_q or q, order, best_chunk, kw)
 
         results, seen = (match_places(q) if kind in (None, "folder") else []), {}
@@ -906,10 +908,11 @@ class _NameIndex:
                 if ("<dir>" if is_dir else ext) in types and ext != ".app"]
         return sorted(fids, key=self.mtime_of, reverse=True)[:n]
 
-    def newest_files(self, n=500):
-        """The n most recently modified files (no folders or apps)."""
+    def newest_files(self, n=500, kind=None):
+        """The n most recently modified files (no apps; folders only for kind "folder")."""
         import heapq
-        fids = [f for f, (ext, is_dir) in self.kind.items() if not is_dir and ext != ".app"]
+        fids = [f for f, (ext, is_dir) in self.kind.items() if ext != ".app"
+                and (kind_ok(kind, ext, is_dir) if kind in KINDS else not is_dir)]
         return heapq.nlargest(n, fids, key=self.mtime_of)
 
     def types(self, fids):

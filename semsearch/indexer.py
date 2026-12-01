@@ -538,10 +538,11 @@ def _purge_out_of_scope(db, cfg, failed):
     if names_only:
         # Text, image vectors and queued OCR of files under names_only_roots (added there later).
         # content_done=2 marks them, so taking the folder out of names_only_roots reads them again
-        rows = db.execute("SELECT id, path FROM files WHERE content_done != 2 AND (ocr_state = 1 "
-                          "OR id IN (SELECT file_id FROM chunks WHERE kind=1) "
-                          "OR id IN (SELECT file_id FROM image_vecs))").fetchall()
-        ids = [fid for fid, path in rows if _under(path, names_only)]
+        inside = _under_any(names_only)
+        has = {r[0] for r in db.execute("SELECT DISTINCT file_id FROM chunks WHERE kind=1 "
+                                        "UNION SELECT file_id FROM image_vecs")}
+        rows = db.execute("SELECT id, path, content_done FROM files WHERE is_dir=0").fetchall()
+        ids = [fid for fid, path, done in rows if (done != 2 or fid in has) and inside(path)]
         for i in range(0, len(ids), 900):
             part = ids[i:i + 900]
             q = ",".join("?" * len(part))
@@ -554,7 +555,8 @@ def _purge_out_of_scope(db, cfg, failed):
             log(f"names only: dropped the text of {dropped} files under names_only_roots")
     # Files kept to names only that are no longer under names_only_roots: read them again
     rows = db.execute("SELECT id, path, ext, size, dataless FROM files WHERE content_done=2").fetchall()
-    back = [r for r in rows if not _under(r[1], names_only)]
+    inside = _under_any(names_only) if names_only else (lambda path: False)
+    back = [r for r in rows if not inside(r[1])]
     for fid, path, ext, size, dataless in back:
         db.execute("UPDATE files SET content_done=?, content_tries=0, ocr_state=? WHERE id=?",
                    (0 if ext in config.CONTENT_EXT and not dataless else 1,
@@ -830,6 +832,8 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
                       "(SELECT file_id FROM chunks WHERE kind=1)").fetchall()
     described = 0
     for fid, path, name in rows:
+        if _under(path, names_only):
+            continue
         desc = appinfo.describe(path)
         if desc:
             ctx[fid] = embed.readable_name(name)

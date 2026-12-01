@@ -1116,6 +1116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             DispatchQueue.main.async {
+                self.foreignService = false  // nothing answers on our port: not another account's
                 // our own child is alive: leave it; otherwise restart after two misses in a row
                 if let p = self.server, p.isRunning {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 30) { self.startServer() }

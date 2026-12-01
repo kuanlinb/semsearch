@@ -6,7 +6,8 @@
   built for Intel (1.23.2), which runs the same model; indexing is several times slower than
   on Apple silicon, and PyTorch features (`"embed_backend": "torch"`, the reranker) are not
   available. The app and helpers now also run on macOS 13.
-- **"Latest files" / 「最新的檔案」 alone lists the newest files**; it returned nothing.
+- **"Latest files" / 「最新的檔案」 alone lists the newest files**, by date (a type filter
+  such as ⌘3 applies); it returned nothing.
 - **`names_only_roots` changes take full effect**: a folder added there also loses its image
   vectors and queued OCR (photos were still found by what they show), the cleanup runs even
   when a mistyped `roots` holds back removals, and taking a folder out of `names_only_roots`
