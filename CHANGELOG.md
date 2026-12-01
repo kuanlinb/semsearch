@@ -6,6 +6,8 @@
   built for Intel (1.23.2), which runs the same model; indexing is several times slower than
   on Apple silicon, and PyTorch features (`"embed_backend": "torch"`, the reranker) are not
   available. The app and helpers now also run on macOS 13.
+  Install from source with a Python 3.11 to 3.13 from python.org; the Homebrew package stays
+  Apple silicon only (Homebrew has no Python builds for Intel Macs).
 - **"Latest files" / 「最新的檔案」 alone lists the newest files**, by date (a type filter
   such as ⌘3 applies); it returned nothing.
 - **`names_only_roots` changes take full effect**: a folder added there also loses its image
