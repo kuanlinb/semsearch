@@ -2,7 +2,10 @@ import json
 import os
 import plistlib
 import subprocess
+import sys
 from datetime import datetime
+
+import pytest
 
 from semsearch import conditions, config, indexer
 from semsearch.search import Searcher
@@ -49,6 +52,7 @@ def _tag(path, agent, page=None):
         subprocess.run(["xattr", "-wx", "com.apple.metadata:kMDItemWhereFroms", data.hex(), str(path)], check=True)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="writes macOS file attributes")
 def test_search_keeps_only_files_that_meet_the_conditions(index_env, monkeypatch):
     monkeypatch.setenv("SEMSEARCH_NOW", "2026-06-18")
     quotes = index_env / "quotes"
@@ -92,3 +96,25 @@ def test_words_that_only_look_like_conditions():
     _, cond = conditions.parse("過去二十五天的報告", NOW)
     assert round((cond["before"] - cond["after"]) / 86400) == 26
     assert [conditions._num(x) for x in ["十", "十五", "二十", "二十五", "兩", "7"]] == [10, 15, 20, 25, 2, 7]
+
+
+def test_a_malformed_download_address_does_not_stop_indexing(monkeypatch):
+    """urlparse raises on it, and one such file stopped every run."""
+    pages = ["https://mail.google.com/mail", "http://[bad/x.pdf"]
+    monkeypatch.setattr(conditions, "_getxattr", lambda path, name:
+                        plistlib.dumps(pages) if name.endswith("WhereFroms") else b"0083;6a28c8e0;Chrome;x")
+    assert conditions.read_source("x") == "Chrome|mail.google.com"
+
+
+def test_recent_is_a_condition_only_about_files():
+    for q in ("recent advances in retrieval", "recent papers on attention"):
+        assert conditions.parse(q, NOW)[1] is None, q
+    for q, rest in [("recent", ""), ("recent Word documents", "Word documents"), ("recent reports", "reports"),
+                    ("the report I edited recently", "the report I edited"), ("最近的報價單", "報價單")]:
+        got, cond = conditions.parse(q, NOW)
+        assert got == rest and cond["after"] == day("2026-05-19"), (q, got, cond)
+
+
+def test_a_named_period_goes_before_recent():
+    for q, words in [("recent reports from the past 7 days", "from the past 7 days"), ("最近的報告，昨天改的", "昨天")]:
+        assert conditions.parse(q, NOW)[1]["time"] in words, q

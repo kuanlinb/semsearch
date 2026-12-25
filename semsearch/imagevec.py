@@ -56,8 +56,11 @@ def _norm(v):
 
 def embed_texts(texts):
     """Vectors for texts that already carry their prompt."""
-    r = _post("/v1/embeddings", {"input": list(texts)})
-    return np.array([_norm(d["embedding"]) for d in sorted(r["data"], key=lambda d: d["index"])])
+    texts = list(texts)
+    data = sorted(_post("/v1/embeddings", {"input": texts})["data"], key=lambda d: d["index"])
+    if [d["index"] for d in data] != list(range(len(texts))):
+        raise ValueError(f"llama-server returned {len(data)} vectors for {len(texts)} texts")
+    return np.array([_norm(d["embedding"]) for d in data])
 
 
 @functools.lru_cache(maxsize=64)

@@ -5,6 +5,7 @@ Override any key of DEFAULTS in ~/.semsearch/config.json, e.g.
 """
 import json
 import os
+import unicodedata
 from pathlib import Path
 
 HOME = Path.home()
@@ -236,6 +237,11 @@ def _read_user():
     return clean, problems
 
 
+def nfc(s):
+    """For comparing names: macOS often stores them decomposed (NFD), what people type is composed."""
+    return s if s.isascii() else unicodedata.normalize("NFC", s)
+
+
 def load():
     """DEFAULTS updated with config.json. cfg["config_problems"] lists what was wrong in the file;
     the indexer does not run while there are any, so a typo never removes part of the index."""
@@ -246,6 +252,7 @@ def load():
     cfg["roots"] = list(cfg["roots"]) + list(cfg.get("extra_roots") or [])
     for key in ("roots", "hot_roots", "names_only_roots"):
         cfg[key] = [os.path.normpath(os.path.expanduser(r)) for r in cfg[key]]
+    cfg["exclude_substrings"] = [nfc(s) for s in cfg["exclude_substrings"]]  # as indexer._excluded compares
     if os.environ.get("SEMSEARCH_PORT"):
         cfg["port"] = int(os.environ["SEMSEARCH_PORT"])
     return cfg

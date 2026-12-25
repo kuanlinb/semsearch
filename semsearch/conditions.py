@@ -118,7 +118,10 @@ def read_source(path):
         # [file URL, page it was on]: the page says more (a Gmail attachment's file URL is on
         # googleusercontent.com, the page is mail.google.com)
         for u in reversed(urls):
-            h = urlparse(u).hostname
+            try:
+                h = urlparse(u).hostname
+            except ValueError:  # "http://[bad/x.pdf"
+                continue
             if h:
                 host = h.lower()
                 break
@@ -196,7 +199,14 @@ def _num(s):
     return _CN.get(s, 1)
 
 
-# Longest phrases first, so "上個月" is not read as "月"
+# "recent" alone says little about files ("recent advances in retrieval"): it counts only before
+# one of these, with at most one word between ("recent Word documents"), or at the end. Not "papers":
+# "recent papers on attention" asks for newly published ones, whenever they were saved
+_FILE_NOUN = (r"(?:files?|folders?|documents?|docs?|pdfs?|notes?|notebooks?|slides?|decks?|presentations?|spreadsheets?|"
+              r"sheets?|images?|pictures?|photos?|screenshots?|scans?|videos?|recordings?|downloads?|attachments?|"
+              r"invoices?|receipts?|bills?|quotes?|contracts?|letters?|drafts?|reports?|emails?|assignments?)")
+
+# Longest phrases first, so "上個月" is not read as "月"; "recent" after all the ones that name a period
 TIME_WORDS = [
     # Traditional / Simplified Chinese
     (r"前天", "daybefore"), (r"昨天|昨日|昨晚", "yesterday"), (r"今天|今日|今早|今晚", "today"),
@@ -216,7 +226,7 @@ TIME_WORDS = [
     (r"\btoday\b|\bthis morning\b|\btonight\b", "today"), (r"\bthis week\b", "thisweek"),
     (r"\blast week\b", "lastweek"), (r"\b(?:in the |over the )?past week\b", "pastweek1"), (r"\bthis month\b", "thismonth"),
     (r"\blast month\b", "lastmonth"), (r"\bthis year\b", "thisyear"), (r"\blast year\b", "lastyear"),
-    (r"\b(?:recent|recently|lately)\b", "recent"),
+    (rf"\b(?:recently|lately|recent(?=\s+(?:\S+\s+)?{_FILE_NOUN}\b|\s*$))\b", "recent"),
     (r"\b(?:in the |over the )?(?:past|last) (\d+) days\b", "pastdays"),
     (r"\b(?:in the |over the )?(?:past|last) (\d+) weeks\b", "pastweeks"),
     (r"\b(?:in the |over the )?(?:past|last) (\d+) months\b", "pastmonths"),
@@ -230,7 +240,7 @@ TIME_WORDS = [
     (r"지난\s*주", "lastweek"), (r"이번\s*달", "thismonth"), (r"지난\s*달", "lastmonth"),
     (r"올해", "thisyear"), (r"작년", "lastyear"), (r"최근", "recent"),
 ]
-_TIME_RES = [(re.compile(p, re.I), k) for p, k in sorted(TIME_WORDS, key=lambda x: -len(x[0]))]
+_TIME_RES = [(re.compile(p, re.I), k) for p, k in sorted(TIME_WORDS, key=lambda x: (x[1] == "recent", -len(x[0])))]
 
 # Words that only glue a condition to the rest ("的", "那個", "that I", "files") are dropped
 # with it when nothing else is left

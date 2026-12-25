@@ -101,7 +101,8 @@ Press **⌥ Space** (Option + Space), type what you are looking for in your own 
 ## Features
 
 - **Reads inside your files**: PDF, Word, PowerPoint, Excel, Markdown, plain text, notebooks, and
-  the text in screenshots and scanned PDFs.
+  the text in screenshots and scanned PDFs. Of a long document, roughly the first 10,000 characters
+  ([limits](docs/troubleshooting.md#limitations)).
 - **Finds apps by what they do**: “take a screenshot” finds Screenshot, “video call” finds FaceTime.
 - **Any language**: ask in Chinese, find an English file, and the other way round.
 - **Understands when and from where**: *“the quote Amy sent on LINE last week”* looks only at
@@ -116,6 +117,23 @@ Press **⌥ Space** (Option + Space), type what you are looking for in your own 
   name and never downloaded.
 - **Private**: runs entirely on your Mac. An optional [GPU reranker](remote/README.md) on another
   machine of yours can sharpen the ranking.
+
+## How well it works
+
+[`eval/lookalike`](eval/lookalike) is a test set of 249 fictional files where every topic has
+look-alikes (three leases, three vehicle policies, 18 months of utility bills), with 76 questions. With the
+default model (bge-m3, int8, no reranker) on an M4 Mac:
+
+| Questions | Right file first | In the first three |
+|---|---|---|
+| All 76 | 60 | 69 |
+| Chinese question, English file (12) | 5 | 8 |
+| English question, Chinese file (15) | 9 | 13 |
+
+The numbers are from [`onnx-int8.json`](eval/lookalike/results/onnx-int8.json), a run from October
+2026; it was not repeated for every release. The files are made up, so your own may do better or worse. The
+[test set's README](eval/lookalike/README.md) has the other kinds of questions, the results with a
+reranker, and the commands to run it yourself.
 
 ## Learn more
 

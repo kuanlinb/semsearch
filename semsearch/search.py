@@ -4,6 +4,7 @@ All vectors live in memory (a float16 tensor on MPS, or a float16 NumPy array wi
 PyTorch); a few hundred thousand chunks take tens of milliseconds. The service reloads
 them after the indexer updates the DB.
 """
+import json
 import os
 import re
 import sqlite3
@@ -13,7 +14,7 @@ import unicodedata
 
 import numpy as np
 
-from . import conditions, config, embed, extract, usage
+from . import conditions, config, embed, extract, indexer, usage
 
 # Usage boost: files opened within USAGE_DAYS move up (more the more recent), and so do
 # files opened from the search panel, especially for the same query
@@ -211,7 +212,7 @@ def _scores(mat, qv, block=8192):
 
 class Searcher:
     def __init__(self):
-        self.cfg = config.load()
+        self.cfg = self.scope = config.load()
         embed.get_model(self.cfg["model"])
         self._qcache = {}
         self.reranker = None
@@ -336,12 +337,8 @@ class Searcher:
         except sqlite3.Error:  # index created by an older version
             recent = {}
         db.close()
-        names = _NameIndex(self._db())
-        app_ids = {f for f, (ext, _) in names.kind.items() if ext == ".app"}
-        # an app's name and its "what it is for" description both count
-        app_rows = np.array([i for i in range(len(fids)) if int(fids[i]) in app_ids], dtype=np.int64)
+        names = _NameIndex(self._db(), self.scope["exclude_substrings"])
         with self.lock:
-            self.app_rows = app_rows
             self.mat, self.chunk_ids, self.chunk_file, self.version = mat, ids, fids, v
             self.chunk_kind = kinds
             self.img_ids, self.img_mat = img_ids, img_mat
@@ -371,7 +368,7 @@ class Searcher:
             cid = best_chunk.get(fid)
             body = None
             if cid:
-                body = db.execute("SELECT text FROM chunks WHERE id=?", (cid,)).fetchone()
+                body = db.execute("SELECT text FROM chunks WHERE id=? AND file_id=? AND kind=1", (cid, fid)).fetchone()
             if not body:
                 body = db.execute("SELECT text FROM chunks WHERE file_id=? AND kind=1 ORDER BY id LIMIT 1",
                                   (fid,)).fetchone()
@@ -413,7 +410,6 @@ class Searcher:
         """Scores from the remote reranker (remote/rerank_server.py), or None when it is down;
         after a failure it is not tried again for REMOTE_BACKOFF seconds, then only once a
         background health check passes."""
-        import json
         import urllib.request
         if not self.remote_ok:
             return None
@@ -493,8 +489,10 @@ class Searcher:
     def _app_vector(self, q):
         """All apps ranked by how well their name or description matches the query; returns file ids."""
         with self.lock:
-            mat, fids, rows = self.mat, self.chunk_file, self.app_rows
-        if mat is None or rows is None or len(rows) == 0:
+            mat, fids = self.mat, self.chunk_file
+        # an app's name and its "what it is for" description both count
+        rows = np.flatnonzero(np.isin(fids, list(self.names.app_names)))
+        if mat is None or len(rows) == 0:
             return []
         if self.torch:
             import torch
@@ -522,12 +520,16 @@ class Searcher:
         long_terms = [t for t in terms if len(t) >= 3]
         if long_terms:
             match = " AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
+            hidden, args = "", [match, k]
+            if self.names.hidden:
+                hidden = "AND c.file_id NOT IN (SELECT value FROM json_each(?)) "
+                args.insert(1, json.dumps(list(self.names.hidden)))
             try:
                 rows = db.execute(
                     "SELECT c.file_id, c.id, bm25(chunks_fts) FROM chunks_fts "
                     "JOIN chunks c ON c.id = chunks_fts.rowid "
-                    "WHERE chunks_fts MATCH ? AND c.kind = 1 ORDER BY bm25(chunks_fts) LIMIT ?",
-                    (match, k)).fetchall()
+                    "WHERE chunks_fts MATCH ? AND c.kind = 1 " + hidden +
+                    "ORDER BY bm25(chunks_fts) LIMIT ?", args).fetchall()
             except sqlite3.Error:
                 rows = []
             for r, (fid, cid, bm) in enumerate(rows):
@@ -537,10 +539,19 @@ class Searcher:
                     hits[fid] = (hits[fid][0], cid, hits[fid][2])
         return hits
 
+    def _shown(self, fids, mat):
+        """These file ids and their vectors, without the excluded files."""
+        if mat is None or not self.names.hidden:
+            return fids, mat
+        keep = np.isin(fids, self.names.ids)
+        if keep.all():
+            return fids, mat
+        return fids[keep], mat[keep] if keep.any() else None
+
     def _image_scores(self, q):
         """[(image file id, similarity)], best first."""
         with self.lock:
-            ids, mat = getattr(self, "img_ids", None), getattr(self, "img_mat", None)
+            ids, mat = self._shown(getattr(self, "img_ids", None), getattr(self, "img_mat", None))
         if mat is None:
             return []
         from . import imagevec
@@ -557,7 +568,7 @@ class Searcher:
     def _gemma_list(self, q, images):
         """File ids by EmbeddingGemma similarity: each file's best chunk, and images (+IMAGE_OFFSET)."""
         with self.lock:
-            fids, mat = getattr(self, "g_fids", None), getattr(self, "g_mat", None)
+            fids, mat = self._shown(getattr(self, "g_fids", None), getattr(self, "g_mat", None))
         if mat is None:
             return []
         from . import imagevec
@@ -597,9 +608,17 @@ class Searcher:
         q = unicodedata.normalize("NFC", q).strip()
         if not q:
             return {"results": [], "ms": 0, "reranked": False}
+        # What was excluded since may still be in the index for a while (indexer._confirmed_gone)
+        cfg = config.load()
+        if not cfg["config_problems"]:
+            self.scope = cfg
+        excluded = self.scope["exclude_substrings"]
+        if excluded != self.names.excluded:
+            self.names = _NameIndex(self._db(), excluded)
+        shown = self.names.ids if self.names.hidden else None
         db = self._db()
         # "上個月 LINE 傳來的報價單": search "報價單" among last month's files that came from LINE
-        use_cond, cond, cond_info, allowed, sem_q = cond, None, None, None, q
+        use_cond, cond, cond_info, allowed, sem_q = cond, None, None, shown, q
         prefer_newest = False
         if use_cond and self.cfg.get("conditions"):
             rest, cond = conditions.parse(q)
@@ -614,7 +633,7 @@ class Searcher:
                 if len(allowed):
                     sem_q = rest
                 else:  # nothing meets them: say so, and search without them
-                    cond, allowed = None, None
+                    cond, allowed = None, shown
         kw_q, want_types = parse_types(sem_q) if sem_q else ("", None)
         if want_types and kw_q == sem_q.lower():
             sem_q = ""  # only type words were left ("上週的 PDF"): list the newest files of that type
@@ -712,6 +731,8 @@ class Searcher:
         if kind in KINDS:  # filter before reranking, so the reranker only spends time on matching files
             fused = {f: fused[f] for f, ext, is_dir in self.names.types(list(fused)) if kind_ok(kind, ext, is_dir)}
         order = sorted(fused, key=lambda f: -fused[f])
+        if excluded:
+            order = self._without_excluded(db, order, excluded)
         reranked, rel = False, {}
         if rerank and (self.reranker or self.remote) and order and not by_date:
             order, reranked, rel = self._rerank(db, sem_q or q, order, best_chunk, kw)
@@ -726,7 +747,7 @@ class Searcher:
             if not row:
                 continue
             path, name, ext, size, mtime, is_dir, dataless, note = row
-            if not _exists(path):
+            if indexer._excluded(path, excluded) or not _exists(path):
                 continue
             key = (name, size) if not is_dir else None
             if key and key in seen:  # list copies of the same file once
@@ -768,6 +789,17 @@ class Searcher:
         if cond_info:
             out["conditions"] = cond_info
         return out
+
+    def _without_excluded(self, db, order, excluded):
+        """The order without excluded files, as far as the reranker reads it."""
+        kept = []
+        for i, fid in enumerate(order):
+            if len(kept) >= self.cfg.get("rerank_top", 40):
+                return kept + order[i:]
+            row = db.execute("SELECT path FROM files WHERE id=?", (fid,)).fetchone()
+            if row and not indexer._excluded(row[0], excluded):
+                kept.append(fid)
+        return kept
 
     def _qvec(self, q):
         """The query's vector, computed once per query: the file, app and sentence steps all use it."""
@@ -811,6 +843,7 @@ class Searcher:
                     i += len(ss)
             except Exception:
                 pass
+        readable = indexer._readable(self.scope)
         for r in [*results, *others]:
             chunk = r.pop("_chunk", "")
             if not chunk:
@@ -819,7 +852,7 @@ class Searcher:
             if around:
                 r["snippet"] = _snippet(chunk, q, around=around)
             r["hits"] = _hit_words(r["snippet"], q)
-            if r["ext"] == ".pdf" and not r["cloud"]:
+            if r["ext"] == ".pdf" and not r["cloud"] and readable(r["path"]):
                 r["page"] = _pdf_page(r["path"], r["mtime"], [around or r["snippet"], chunk])
 
     def status(self):
@@ -831,15 +864,15 @@ class Searcher:
         return out
 
 
-def _nfc(s):
-    return unicodedata.normalize("NFC", s) if not s.isascii() else s
-
-
 class _NameIndex:
     """All names and folder paths in one in-memory string; str.find is much faster than SQL LIKE."""
 
-    def __init__(self, db):
+    def __init__(self, db, excluded=()):
         rows = db.execute("SELECT id, name, parent, mtime, ext, is_dir FROM files").fetchall()
+        self.excluded, self.hidden = excluded, set()  # hidden: excluded since they were indexed
+        if excluded:
+            self.hidden = {f for f, path in db.execute("SELECT id, path FROM files") if indexer._excluded(path, excluded)}
+            rows = [r for r in rows if r[0] not in self.hidden]
         try:
             self.src = dict(db.execute("SELECT id, src FROM files WHERE src != ''"))
         except sqlite3.Error:  # index from before sources were recorded
@@ -851,14 +884,14 @@ class _NameIndex:
         self.app_names = {}
         for r in rows:
             if r[4] == ".app":
-                self.app_names[r[0]] = _nfc(r[1].split("（")[0].removesuffix(".app").lower())
+                self.app_names[r[0]] = config.nfc(r[1].split("（")[0].removesuffix(".app").lower())
         self.mtime = np.array([r[3] or 0 for r in rows], dtype=np.float64)
-        names = [_nfc(r[1].lower().replace("\n", " ")) for r in rows]
+        names = [config.nfc(r[1].lower().replace("\n", " ")) for r in rows]
         self.blob = "\n".join(names)
         self.starts = np.cumsum([0] + [len(n) + 1 for n in names[:-1]]) if names else np.zeros(0)
         parents = {}
         for i, r in enumerate(rows):
-            parents.setdefault(_nfc(r[2].lower()), []).append(i)
+            parents.setdefault(config.nfc(r[2].lower()), []).append(i)
         self.parent_keys = list(parents)
         self.parent_rows = [np.array(v) for v in parents.values()]
         self.parent_blob = "\n".join(k.replace("\n", " ") for k in self.parent_keys)
@@ -883,7 +916,7 @@ class _NameIndex:
 
     def exact_names(self, q):
         """Files whose whole name, without the extension, is the query ("履歷" → 履歷.txt)."""
-        q = _nfc(q.strip().lower())
+        q = config.nfc(q.strip().lower())
         if not q or (len(q) == 1 and q.isascii()):
             return []
         if not hasattr(self, "_stems"):

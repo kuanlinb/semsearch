@@ -10,6 +10,7 @@
  "reranked ": "再ランク ",
  "{n} results · ": "{n} 件 · ",
  "Nothing found. Try describing it differently.": "見つかりませんでした。別の言い方で試してください。",
+ "Search failed: {error}": "検索に失敗しました：{error}",
  "Cannot reach the search service ({url}); it may still be starting.": "検索サービスに接続できません（{url}）。起動中の可能性があります。",
  "Copied: ": "コピーしました：",
  "Loading index status…": "インデックスの状態を読み込み中…",

@@ -120,6 +120,7 @@ struct SearchResponse: Decodable {
     let ms: Int
     let reranked: Bool?
     let conditions: Conditions?  // time and source words the service took out of the query
+    let error: String?  // why the search failed, e.g. while the index is rebuilt for another model
 }
 
 // MARK: - Global hotkey (Carbon; needs no Accessibility permission)
@@ -854,6 +855,7 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
                     self.footer.stringValue = r.results.isEmpty
                         ? (k == nil ? L("Nothing found. Try describing it differently.") : L("Nothing of this type. Press ⌘1 to see all."))
                         : L("{n} results", ["n": r.results.count]) + mark
+                    if let e = r.error { self.footer.stringValue = L("Search failed: {error}", ["error": e]) }
                     self.footer.toolTip = "\(r.ms) ms"
                     if fine, let keep, self.table.selectedRow > 0,
                        let i = self.hits.firstIndex(where: { $0.path == keep }) {

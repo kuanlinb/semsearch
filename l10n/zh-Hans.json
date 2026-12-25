@@ -10,6 +10,7 @@
  "reranked ": "精排 ",
  "{n} results · ": "{n} 条 · ",
  "Nothing found. Try describing it differently.": "没有找到相关文件，换个说法试试",
+ "Search failed: {error}": "搜索失败：{error}",
  "Cannot reach the search service ({url}); it may still be starting.": "无法连接搜索服务（{url}），可能还在启动，请稍等几秒再试",
  "Copied: ": "已复制路径：",
  "Loading index status…": "正在读取索引状态…",

@@ -7,8 +7,10 @@ import argparse
 import json
 import os
 import re
+import signal
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -75,11 +77,16 @@ def skip_dir(name: str, siblings=()) -> bool:
     return False
 
 
-def _excluded(path: str) -> bool:
-    return any(s in path for s in _exclude_substrings)
-
-
 _exclude_substrings = []
+
+
+def _excluded(path: str, substrings=_exclude_substrings) -> bool:
+    if not substrings:
+        return False
+    composed = config.nfc(path)
+    return any(s in path or s in composed for s in substrings)
+
+
 # Folders whose files are never folded into a dataset: Desktop and Downloads themselves
 # (hot_roots), where 150 screenshots are the user's own files, not training data
 _never_collapse = set()
@@ -147,17 +154,19 @@ def walk(roots, failed=None):
 
 
 def _under(path, dirs):
-    return any(path == d or path.startswith(d.rstrip("/") + "/") for d in dirs)
+    path = config.nfc(path)
+    return any(path == d or path.startswith(d.rstrip("/") + "/") for d in map(config.nfc, dirs))
 
 
 def _under_any(dirs):
     """A fast _under(path, dirs) for many dirs (a watcher run can bring tens of thousands):
     looks the path and its parents up in a set."""
-    dirs = {d.rstrip("/") or "/" for d in dirs}
+    dirs = {config.nfc(d).rstrip("/") or "/" for d in dirs}
     if "/" in dirs:
         return lambda path: True
 
     def check(path):
+        path = config.nfc(path)
         while path and path != "/":
             if path in dirs:
                 return True
@@ -166,14 +175,38 @@ def _under_any(dirs):
     return check
 
 
+def _in_scope(cfg):
+    """Whether a scan would find this path: under a folder to index, not excluded, and not through a
+    symlink below that folder. What is in the index may have been added under other settings, or
+    have moved since."""
+    roots = {config.nfc(r).rstrip("/") or "/" for r in cfg["roots"]}
+
+    def check(path):
+        if _excluded(path, cfg["exclude_substrings"]):
+            return False
+        while config.nfc(path) not in roots:
+            if path in ("", "/") or os.path.islink(path):
+                return False
+            path = os.path.dirname(path)
+        return True
+    return check
+
+
+def _readable(cfg):
+    """Whether the contents of a file may be read: in scope and not names only."""
+    in_scope, names_only = _in_scope(cfg), _under_any(cfg["names_only_roots"])
+    return lambda path: not names_only(path) and in_scope(path)
+
+
 def change_target(path, roots):
     """The folder to rescan when the file watcher reports `path`, or None when the index never
     looks there (outside the roots, hidden, packages, build output, excluded). A change inside
     an app or other bundle counts as the bundle changing."""
     root = next((r for r in roots if _under(path, [r])), None)
-    if root is None or path == root or _excluded(path):
+    if root is None or config.nfc(path) == config.nfc(root) or _excluded(path):
         return None
-    parts = path[len(root.rstrip("/")) + 1:].split("/")
+    # Counted in folders, not characters: the watcher may spell the root decomposed (NFD)
+    parts = path.split("/")[root.rstrip("/").count("/") + 1:]
     for i, name in enumerate(parts[:-1]):
         if skip_dir(name):
             return None
@@ -247,25 +280,27 @@ def app_names(paths):
 
 
 def _extract_job(args):
-    path, ext, size = args
+    """(path, passages): none when the file has no text, None when it could not be read."""
+    path, ext, size, cfg = args
     try:
         os.nice(10)
     except Exception:
         pass
+    if not _readable(cfg)(path):  # it may have moved while it waited for its turn, or to be tried again
+        return path, None
     try:  # the file may have become cloud-only since it was scanned: never trigger a download
-        if os.stat(path, follow_symlinks=False).st_flags & config.SF_DATALESS:
-            return path, []
-    except OSError:
-        return path, []
-    text = extract.extract(Path(path), ext, size)
-    return path, extract.chunk(text) if text else []
+        if getattr(os.stat(path, follow_symlinks=False), "st_flags", 0) & config.SF_DATALESS:
+            return path, None
+        return path, extract.chunk(extract.extract(Path(path), ext, size))
+    except Exception:
+        return path, None
 
 
 EXTRACT_TIMEOUT = 300  # seconds allowed for extracting one batch of 100 documents
 
 
 def _kill_pool(pool):
-    for p in list(getattr(pool, "_processes", {}).values()):
+    for p in list((getattr(pool, "_processes", None) or {}).values()):  # None: killed before
         try:
             p.kill()
         except Exception:
@@ -275,7 +310,7 @@ def _kill_pool(pool):
 
 def _extract_batch(pool, jobs, workers, on_progress=lambda: None):
     """Extract text in worker processes. If a file crashes or hangs a worker, restart the pool
-    and treat that file as having no text."""
+    and give None for that file, as for one that cannot be read."""
     from concurrent.futures import wait
     from concurrent.futures.process import BrokenProcessPool
     futs = {pool.submit(_extract_job, j): j[0] for j in jobs}
@@ -288,22 +323,25 @@ def _extract_batch(pool, jobs, workers, on_progress=lambda: None):
         except BrokenProcessPool:
             broken = True
         except Exception:
-            out[futs[f]] = []
+            out[futs[f]] = None
     if broken:
         log("extractor hung or crashed; restarting the pool and retrying the rest one by one")
         _kill_pool(pool)
         pool = ProcessPoolExecutor(max_workers=workers)
-        for path, ext, size in jobs:
+        for job in jobs:
+            path = job[0]
             if path in out:
                 continue
-            f = pool.submit(_extract_job, (path, ext, size))
+            f = pool.submit(_extract_job, job)
             on_progress()  # slow retries are still progress for the watchdog
             try:
                 out[path] = f.result(timeout=60)[1]
-            except Exception:
-                log("  skipped:", path)
-                out[path] = []
+            except BaseException as e:
                 _kill_pool(pool)
+                if not isinstance(e, Exception):  # quitting: only this function knows the new pool
+                    raise
+                log("  skipped:", path)
+                out[path] = None
                 pool = ProcessPoolExecutor(max_workers=workers)
     return out, pool
 
@@ -351,7 +389,7 @@ def _ocr_size_ok(path):
         return False
 
 
-def run_ocr(db, cfg, ctx, pending, flush, bump, progress, names_only):
+def run_ocr(db, cfg, ctx, pending, flush, bump, progress, readable):
     """Phase 3: recognize text in images and scanned PDFs with macOS Vision.
 
     Files in hot_roots (Downloads, Desktop) and newer files go first. Runs for at most
@@ -373,11 +411,11 @@ def run_ocr(db, cfg, ctx, pending, flush, bump, progress, names_only):
                            "AND content_done=1 AND id NOT IN (SELECT file_id FROM chunks WHERE kind=1)",
                            (config.OCR_MAX_BYTES,)).fetchall()
         db.executemany("UPDATE files SET ocr_state=1 WHERE id=?",
-                       [(fid,) for fid, path in rows if not _under(path, names_only)])
+                       [(fid,) for fid, path in rows if not _under(path, cfg["names_only_roots"])])
         db.execute("INSERT OR REPLACE INTO meta VALUES('ocr_init', '1')")
         db.commit()
     rows = db.execute("SELECT id, path, name, mtime FROM files WHERE ocr_state=1 AND dataless=0").fetchall()
-    rows = [r for r in rows if not _under(r[1], names_only)]  # added there since it was queued
+    rows = [r for r in rows if readable(r[1])]
     if not rows:
         return
     hot = cfg["hot_roots"]
@@ -402,8 +440,8 @@ def run_ocr(db, cfg, ctx, pending, flush, bump, progress, names_only):
             text = ""
             if "\n" in path or "\r" in path:
                 pass  # the helper reads one path per line: such a name would shift every answer
-            elif _is_cloud_only(path):
-                continue  # evicted to the cloud since the scan; stays queued for when it is back
+            elif not readable(path) or _is_cloud_only(path):
+                continue  # moved, or evicted to the cloud, since the scan; stays queued for when it is back
             else:
                 if proc is None or proc.poll() is not None:
                     proc = start()
@@ -427,12 +465,8 @@ def run_ocr(db, cfg, ctx, pending, flush, bump, progress, names_only):
             text = extract._clean(text)
             if len(text) >= 20 and not extract.garbled(text):
                 ctx[fid] = embed.readable_name(name)
-                old = [r[0] for r in db.execute("SELECT id FROM chunks WHERE file_id=? AND kind=1", (fid,))]
-                if old:
-                    qm = ",".join("?" * len(old))
-                    db.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({qm})", old)
-                    db.execute(f"DELETE FROM chunks WHERE id IN ({qm})", old)
-                    db.execute(f"DELETE FROM gemma_vecs WHERE chunk_id IN ({qm})", old)
+                # Text that a PDF has itself stays, next to this: OCR makes mistakes and reads five pages,
+                # and the PDF's own text may be only a cover or stamps. Which one says more is hard to tell
                 for c in extract.chunk(text[: config.MAX_CHARS_PER_FILE]):
                     pending.append((fid, KIND_CONTENT, c))
                 found += 1
@@ -453,7 +487,7 @@ def run_ocr(db, cfg, ctx, pending, flush, bump, progress, names_only):
     log(f"OCR: {done} files, {found} with text, {time.time() - t0:.0f}s, {len(rows) - done} left")
 
 
-def run_images(db, cfg, bump, progress, names_only):
+def run_images(db, cfg, bump, progress, readable):
     """Phase 4: one vector per image from llama-server's image encoder, at most
     `image_minutes` per run; the rest waits for the next run."""
     from . import imagevec
@@ -464,7 +498,7 @@ def run_images(db, cfg, bump, progress, names_only):
     rows = db.execute(f"SELECT id, path FROM files WHERE is_dir=0 AND dataless=0 AND size <= ? "
                       f"AND ext IN ({q}) AND id NOT IN (SELECT file_id FROM image_vecs)",
                       [config.OCR_MAX_BYTES, *config.IMAGE_EXT]).fetchall()
-    rows = [r for r in rows if not _under(r[1], names_only)]
+    rows = [r for r in rows if readable(r[1])]
     log("images to embed:", len(rows))
     t0 = time.time()
     deadline = t0 + 60 * cfg.get("image_minutes", 15)
@@ -473,7 +507,7 @@ def run_images(db, cfg, bump, progress, names_only):
         if time.time() > deadline:
             log("image time is up; the rest waits for the next run")
             break
-        if _is_cloud_only(path):  # evicted to the cloud since the scan: reading it downloads it
+        if not readable(path) or _is_cloud_only(path):  # moved, or evicted to the cloud, since the scan
             continue
         try:
             v = imagevec.image_vector(path).astype(np.float16)
@@ -502,7 +536,7 @@ def run_images(db, cfg, bump, progress, names_only):
 def _is_cloud_only(path):
     """Whether the file is now only in the cloud (or gone): opening it would download it."""
     try:
-        return bool(os.stat(path).st_flags & config.SF_DATALESS)
+        return bool(getattr(os.stat(path), "st_flags", 0) & config.SF_DATALESS)
     except OSError:
         return True
 
@@ -554,15 +588,6 @@ def _purge_out_of_scope(db, cfg, failed):
         dropped = len(ids)
         if dropped:
             log(f"names only: dropped the text of {dropped} files under names_only_roots")
-    if not db.execute("SELECT v FROM meta WHERE k='names_only_marks'").fetchone():
-        q = ",".join("?" * len(config.CONTENT_EXT))
-        rows = db.execute(f"SELECT id, path FROM files WHERE content_done=1 AND is_dir=0 AND dataless=0 "
-                          f"AND ext IN ({q}) AND id NOT IN (SELECT file_id FROM chunks WHERE kind=1)",
-                          list(config.CONTENT_EXT)).fetchall()
-        inside = _under_any(names_only) if names_only else (lambda path: False)
-        db.executemany("UPDATE files SET content_done=?, content_tries=0 WHERE id=?",
-                       [(2 if inside(path) else 0, fid) for fid, path in rows])
-        db.execute("INSERT OR REPLACE INTO meta VALUES('names_only_marks', '1')")
     # Files kept to names only that are no longer under names_only_roots: read them again
     rows = db.execute("SELECT id, path, ext, size, dataless FROM files WHERE content_done=2").fetchall()
     inside = _under_any(names_only) if names_only else (lambda path: False)
@@ -574,6 +599,53 @@ def _purge_out_of_scope(db, cfg, failed):
     if back:
         log(f"names only: {len(back)} files are no longer under names_only_roots; reading them again")
     return len(gone) + dropped + len(back)
+
+
+def _reread_once(db):
+    """Once after an upgrade from 0.1.8 or older: queue the documents that versions up to then may
+    have read wrongly. Reading them is quick; only the ones whose text changed are embedded again."""
+    if db.execute("SELECT v FROM meta WHERE k='reread_once'").fetchone():
+        return
+    # Text files that were not UTF-8 came out garbled or without their non-English part, and Office
+    # files missed grouped shapes, headers, nested tables or cells. Of the other kinds, only files
+    # left without text: under 20 characters, or in a folder taken out of names_only_roots by 0.1.7
+    again = sorted(config.PROSE_EXT | {".pptx", ".docx", ".xlsx"})
+    marks = lambda exts: ",".join("?" * len(exts))  # noqa: E731
+    n = db.execute(f"UPDATE files SET content_done=0, content_tries=0 WHERE content_done=1 AND is_dir=0 AND dataless=0 "
+                   f"AND (ext IN ({marks(again)}) OR (ext IN ({marks(config.CONTENT_EXT)}) "
+                   "AND id NOT IN (SELECT file_id FROM chunks WHERE kind=1)))",
+                   [*again, *config.CONTENT_EXT]).rowcount
+    # Documents given up on because three runs were interrupted while they waited in the same
+    # batch: one more round, one by one in case one of them really stops the indexer
+    n += db.execute("UPDATE files SET content_tries=1 WHERE content_done=0 AND content_tries >= 3").rowcount
+    db.execute("INSERT OR REPLACE INTO meta VALUES('reread_once', '1')")
+    db.commit()
+    if n:
+        log(f"reading {n} documents again, once, that an older version may have read wrongly")
+
+
+MAX_TRIES = 3
+BUSY = 0.25  # what counts of a try when there was no memory for the document, or the model was starting
+TRY_AGAIN = 24 * 60 * 60
+
+
+def _retry_given_up(db):
+    """No document is given up on for good, as the reason may be gone by now (a permission, a slow
+    drive, memory): once a day each one gets one more try."""
+    last = db.execute("SELECT v FROM meta WHERE k='given_up_retry'").fetchone()
+    if last and time.time() - float(last[0]) < TRY_AGAIN:
+        return
+    if last:
+        db.execute("UPDATE files SET content_tries=? WHERE content_done=0 AND content_tries >= ?",
+                   (MAX_TRIES - 1, MAX_TRIES))
+    db.execute("INSERT OR REPLACE INTO meta VALUES('given_up_retry', ?)", (str(time.time()),))
+    db.commit()
+
+
+def _nothing_to_do_with_documents(e):
+    """Quitting, a full disk, no more processes. (Errors of llama-server are OSErrors too.)"""
+    return isinstance(e, (SystemExit, KeyboardInterrupt, sqlite3.OperationalError)) or (
+        isinstance(e, OSError) and not isinstance(e, (urllib.error.URLError, ConnectionError, TimeoutError)))
 
 
 def _delete_chunks(db, cids):
@@ -635,8 +707,26 @@ def _confirmed_gone(db, gone, n_scanned, full):
     return confirmed
 
 
+_exit_code = [143]  # of a run ended by SIGTERM: quitting the app, or _stop_run
+
+
+def _stop_run(code, grace=30):
+    """Over the memory limit: end the run as quitting the app does, so that the documents being read
+    are not blamed for it; on the spot if it does not react."""
+    _exit_code[0] = code
+    signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+    time.sleep(grace)
+    os._exit(code)
+
+
+# Exit codes for a run that did not happen; the service then keeps the changed folders for later
+EXIT_BUSY = 5    # another indexer is running
+EXIT_CONFIG = 6  # config.json has to be fixed first
+
+
 def run(full=False, limit=None, workers=4, quick=False, paths=None):
-    """paths: rescan only these folders (what the file watcher saw change), like a quick run."""
+    """paths: rescan only these folders (what the file watcher saw change), like a quick run.
+    Returns None, or EXIT_CONFIG when nothing was indexed."""
     cfg = config.load()
     if cfg["config_problems"]:
         # Running with half the settings could index folders the user excluded, or (with a
@@ -644,13 +734,13 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         for p in cfg["config_problems"]:
             log("config problem:", p)
         log("not indexing until config.json is fixed")
-        return
+        return EXIT_CONFIG
     WAKE.unlink(missing_ok=True)  # this run picks up the new files
     _exclude_substrings[:] = cfg.get("exclude_substrings", [])
     _never_collapse.clear()
     _never_collapse.update(cfg["hot_roots"])
     from . import memguard
-    memguard.start("indexer", cfg.get("max_indexer_mb"), every=15, log=log)
+    memguard.start("indexer", cfg.get("max_indexer_mb"), every=15, log=log, exit=_stop_run)
     embed.get_model(cfg["model"])
     db = connect()
     old_model = db.execute("SELECT v FROM meta WHERE k='model'").fetchone()
@@ -668,7 +758,7 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
             f'not rebuilding. To switch, set "embed_backend": "{backend}" in config.json '
             "(that rebuilds the whole index), or run with --full.")
         db.close()
-        return
+        return EXIT_CONFIG
     if full or (old_model and (old_model[0] != cfg["model"] or built_with != backend)):
         log("clearing the old index")
         db.executescript("DELETE FROM files; DELETE FROM chunks; DELETE FROM chunks_fts; DELETE FROM image_vecs; "
@@ -688,7 +778,7 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
     last_full = db.execute("SELECT v FROM meta WHERE k='last_full'").fetchone()
     if paths:
         quick = True  # never counts as a full scan
-        roots = _dedupe_roots([p for p in paths if os.path.isdir(p) and _under(p, cfg["roots"])])
+        roots = _dedupe_roots([p for p in paths if os.path.isdir(p) and _in_scope(cfg)(p)])
         log("rescanning changed folders:", ", ".join(roots[:5]) + (f" and {len(roots) - 5} more" if len(roots) > 5 else ""))
     else:
         if quick and (not last_full or time.time() - float(last_full[0]) > config.FULL_EVERY):
@@ -709,7 +799,6 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
             if time.time() - progress[0] > 900:
                 log("no progress for 15 minutes; exiting so the next run can resume")
                 os._exit(3)
-    import threading
     threading.Thread(target=watchdog, daemon=True).start()
 
     for path, st, is_dir, note in walk(roots, failed):
@@ -750,6 +839,8 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         if not pending:
             return
         vecs = embed.encode([embed.content_text(ctx[f], t) if k == KIND_CONTENT else t for f, k, t in pending])
+        if len(vecs) != len(pending):
+            raise ValueError(f"the model returned {len(vecs)} vectors for {len(pending)} texts")
         if gemma:
             g = [f"title: {ctx[f]} | text: {t}" if k == KIND_CONTENT else f"title: none | text: {t}"
                  for f, k, t in pending]
@@ -768,6 +859,13 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
             embed.release_gpu_cache()
 
     flushes = [0]
+
+    def check_model():
+        """Raises when the model does not even take a text that is known to be good."""
+        if len(embed.encode(["hello"])) != 1:
+            raise ValueError("the model returned no vector")
+        if gemma:
+            imagevec.embed_texts(["title: none | text: hello"])
 
     def drop_chunks(fid, content_only=False):
         sql = "SELECT id FROM chunks WHERE file_id=?" + (" AND kind=1" if content_only else "")
@@ -788,7 +886,7 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         # Read by the "Building the index" bar on the panel; removed when the run is done
         db.execute("INSERT OR REPLACE INTO meta VALUES('progress', ?)", (f"{stage} {done} {total}",))
 
-    names_only = cfg["names_only_roots"]
+    names_only, readable = cfg["names_only_roots"], _readable(cfg)
     apps = app_names([t[0] for t in todo if t[0].endswith(".app")])
     # Phase 1: embed every name first (fast), so the whole index is searchable by name right away
     t0 = time.time()
@@ -829,12 +927,14 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         log(f"  names {done}/{len(todo)} ({done / (time.time() - t0):.0f}/s)")
 
     # Files indexed before sources were recorded
-    old = db.execute("SELECT id, path FROM files WHERE src IS NULL AND is_dir=0").fetchall()
-    for fid, path in old:
-        db.execute("UPDATE files SET src=? WHERE id=?", (conditions.read_source(path), fid))
-    if old:
+    in_scope, n = _in_scope(cfg), 0
+    for fid, path in db.execute("SELECT id, path FROM files WHERE src IS NULL AND is_dir=0").fetchall():
+        if in_scope(path):
+            db.execute("UPDATE files SET src=? WHERE id=?", (conditions.read_source(path), fid))
+            n += 1
+    if n:
         bump()
-        log(f"sources read for {len(old)} files")
+        log(f"sources read for {n} files")
 
     # Apps: index a one-line "what it is for" description as the app's text, so a query like
     # "note-taking app" or "take a screenshot" finds it. Covers apps indexed before this existed.
@@ -842,7 +942,7 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
                       "(SELECT file_id FROM chunks WHERE kind=1)").fetchall()
     described = 0
     for fid, path, name in rows:
-        if _under(path, names_only):
+        if not readable(path):
             continue
         desc = appinfo.describe(path)
         if desc:
@@ -855,41 +955,106 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         log("app descriptions", described)
 
     # Phase 2: document contents, including leftovers from an interrupted run.
-    # At most 3 attempts per document, so one broken PDF can't block every future run.
-    rows = db.execute("SELECT id, path, ext, size, name FROM files "
-                      "WHERE content_done=0 AND content_tries < 3 AND dataless=0").fetchall()
-    rows = [r for r in rows if not _under(r[1], names_only)]  # added there since it was queued
+    # A document is read (content_done=1, with or without text) or it stays queued. A try is counted
+    # before reading, so that it survives a crash, and taken back when the document is not to blame: the
+    # run was ended (quitting, the memory limit), the disk is full, it was read together with others. Only
+    # BUSY of it is kept when there was no memory, or the model was starting, for the document alone.
+    # Documents with any of that, or from a batch that failed (-1), are read last and one by one, the
+    # least tried first, so whatever stops the runs is found and does not keep the others waiting: over
+    # the memory limit with a single document is a full try. After MAX_TRIES a document waits a day.
+    _reread_once(db)
+    _retry_given_up(db)
+    rows = db.execute("SELECT id, path, ext, size, name, content_tries FROM files "
+                      "WHERE content_done=0 AND content_tries < ? AND dataless=0", (MAX_TRIES,)).fetchall()
+    rows = [r for r in rows if readable(r[1]) and not _is_cloud_only(r[1])]  # the others wait, no try used
     log("documents to read:", len(rows))
     t1 = time.time()
-    batch = 100
+    fresh, again = [r for r in rows if not r[5]], sorted((r for r in rows if r[5]), key=lambda r: r[5])
+    parts = [fresh[i:i + 100] for i in range(0, len(fresh), 100)] + [[r] for r in again]
+    if rows:
+        check_model()
     pool = ProcessPoolExecutor(max_workers=workers)
-    try:
-        for b in range(0, len(rows), batch):
-            part = rows[b:b + batch]
-            db.executemany("UPDATE files SET content_tries = content_tries + 1 WHERE id=?",
-                           [(r[0],) for r in part])
-            db.commit()
-            contents, pool = _extract_batch(pool, [(path, ext, size) for _, path, ext, size, _ in part],
-                                            workers, on_progress=lambda: progress.__setitem__(0, time.time()))
-            for fid, path, ext, size, name in part:
-                drop_chunks(fid, content_only=True)
+
+    def read_documents(part):
+        nonlocal pool
+        contents, pool = _extract_batch(pool, [(path, ext, size, cfg) for _, path, ext, size, *_ in part],
+                                        workers, on_progress=lambda: progress.__setitem__(0, time.time()))
+        read, unread, scans = [], [], []
+        for fid, path, ext, size, name, _ in part:
+            chunks = contents.get(path)
+            if chunks is None:
+                log("  could not be read:", path)
+                unread.append((fid, ext, path))
+                continue
+            read.append((fid,))
+            old = [r[0] for r in db.execute("SELECT text FROM chunks WHERE file_id=? AND kind=1 ORDER BY id", (fid,))]
+            if ext == ".pdf" and not old and sum(map(len, chunks)) < 20 and _ocr_size_ok(path):
+                scans.append((fid,))
+            # Read before: only a different text is embedded again. It is never replaced by none, except
+            # the slide labels older versions took for text. What a PDF has already is from OCR (see run_ocr)
+            if chunks != old and (chunks or ext == ".pptx" and extract.only_slide_labels(old)):
+                if ext != ".pdf":
+                    drop_chunks(fid, content_only=True)
                 ctx[fid] = embed.readable_name(name)
-                for c in contents.get(path, []):
-                    pending.append((fid, KIND_CONTENT, c))
-                if len(pending) >= 512:
-                    flush()
-            flush()
-            db.executemany("UPDATE files SET content_done=1 WHERE id=?", [(r[0],) for r in part])
-            # A PDF without extractable text is most likely a scan: queue it for OCR
-            db.executemany("UPDATE files SET ocr_state=1 WHERE id=?",
-                           [(fid,) for fid, path, ext, _, _ in part
-                            if ext == ".pdf" and not contents.get(path) and _ocr_size_ok(path)])
-            done = b + len(part)
-            show_progress("content", done, len(rows))
-            bump()
+                pending.extend((fid, KIND_CONTENT, c) for c in chunks)
+            if len(pending) >= 512:
+                flush()
+        flush()
+        # A PDF without extractable text (or only a scanner's stamp) is most likely a scan: queue it for
+        # OCR, unless that was done already (and could read the file). Also one that cannot be read at all
+        db.executemany("UPDATE files SET ocr_state=1 WHERE id=? AND (ocr_state!=2 OR content_tries >= 2)", scans)
+        db.executemany("UPDATE files SET ocr_state=1 WHERE id=? AND ocr_state=0 AND content_tries >= ?",
+                       [(fid, MAX_TRIES) for fid, ext, path in unread if ext == ".pdf" and _ocr_size_ok(path)])
+        db.executemany("UPDATE files SET content_done=1, content_tries=0 WHERE id=?", read)
+
+    def set_tries(part, cost):
+        """The tries before this run and `cost`. Not added up: a stop may come at any moment, also right
+        after the try was stored. Without cost, a batch is marked to be read one by one."""
+        db.executemany("UPDATE files SET content_tries=? WHERE id=? AND content_done=0",
+                       [(max(0, r[5]) + cost if cost else r[5] if len(part) == 1 else -1, r[0]) for r in part])
+        db.commit()
+
+    done = 0
+    try:
+        while parts:
+            part = [r for r in parts.pop(0) if readable(r[1])]  # it may have moved since the run began
+            if not part:
+                continue
+            alone = len(part) == 1
+            try:
+                set_tries(part, 1)
+                read_documents(part)
+                show_progress("content", done + len(part), len(rows))
+                bump()  # commits the documents too: the search service must not miss them
+            except (Exception, SystemExit, KeyboardInterrupt) as e:
+                db.rollback()
+                pending.clear()
+                busy = (isinstance(e, MemoryError) or "memory" in str(e).lower()
+                        or isinstance(e, urllib.error.HTTPError) and e.code == 503)  # still starting
+                cost = 0 if not alone else BUSY if busy else 1
+                try:
+                    if _nothing_to_do_with_documents(e):
+                        raise e
+                    check_model()  # if it stopped working, the run ends here and this counts as a crash does
+                except (Exception, SystemExit, KeyboardInterrupt) as end:
+                    if _nothing_to_do_with_documents(end):
+                        if not (alone and isinstance(end, SystemExit) and end.code == memguard.EXIT):
+                            set_tries(part, 0)
+                    elif busy:
+                        set_tries(part, cost)
+                    raise
+                set_tries(part, cost)
+                _kill_pool(pool)
+                pool = ProcessPoolExecutor(max_workers=workers)
+                if not alone:  # look for the one it refuses
+                    parts[:0] = [[r] for r in part]
+                    continue
+                log("  skipped:", part[0][1], repr(e))
+            done += len(part)
             progress[0] = time.time()  # a batch with no extractable text (scanned PDFs) is still progress
-            el = time.time() - t1
-            log(f"  contents {done}/{len(rows)} ({done / el:.1f}/s, ~{(len(rows) - done) * el / done / 60:.0f} min left)")
+            if len(part) > 1 or done % 100 == 0 or not parts:
+                el = time.time() - t1
+                log(f"  contents {done}/{len(rows)} ({done / el:.1f}/s, ~{(len(rows) - done) * el / done / 60:.0f} min left)")
     finally:
         _kill_pool(pool)
 
@@ -898,10 +1063,10 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
     db.commit()
     # Phase 3: OCR of images and scanned PDFs, at most `ocr_minutes` per run
     if not limit:
-        run_ocr(db, cfg, ctx, pending, flush, bump, progress, names_only)
+        run_ocr(db, cfg, ctx, pending, flush, bump, progress, readable)
     # Phase 4: what photos show, as vectors in a separate image space (optional)
     if not limit and cfg.get("image_search"):
-        run_images(db, cfg, bump, progress, names_only)
+        run_images(db, cfg, bump, progress, readable)
 
     removed = 0
     if not limit:
@@ -940,8 +1105,8 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
 def main():
     # Debugging: `kill -USR1 <pid>` writes every thread's current stack to indexer.log
     import faulthandler
-    import signal
     faulthandler.register(signal.SIGUSR1, all_threads=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(_exit_code[0]))  # run() cleans up first
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="rebuild from scratch")
     ap.add_argument("--limit", type=int, help="process only the first N entries (testing)")
@@ -966,8 +1131,10 @@ def main():
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         log("another indexer is running; skipping")
-        sys.exit(0)
-    run(full=a.full, limit=a.limit, workers=a.workers, quick=a.quick, paths=a.paths)
+        sys.exit(EXIT_BUSY)
+    code = run(full=a.full, limit=a.limit, workers=a.workers, quick=a.quick, paths=a.paths)
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":
