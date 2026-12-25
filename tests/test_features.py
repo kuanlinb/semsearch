@@ -142,6 +142,17 @@ def test_opened_endpoint_records_round_trip(index_env, service):
     assert usage.load()["/tmp/report.pdf"][0] == 1
 
 
+def test_ss_shows_why_a_search_failed(index_env, service, monkeypatch, capsys):
+    from semsearch import cli
+
+    def fail(*args, **kw):
+        raise RuntimeError("index and query model differ")
+    monkeypatch.setattr(sys, "argv", ["ss", "rent"])
+    monkeypatch.setattr(server, "searcher", type("S", (), {"search": fail}))
+    assert cli.main() == 1
+    assert "index and query model differ" in capsys.readouterr().out
+
+
 # ---- remote reranker ----
 
 class _Reranker(BaseHTTPRequestHandler):
@@ -249,7 +260,8 @@ def _text_png(path, text):
     from PIL import Image, ImageDraw, ImageFont
     img = Image.new("RGB", (1400, 600), "white")
     draw = ImageDraw.Draw(img)
-    font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 52)
+    font = (ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 52) if sys.platform == "darwin"
+            else ImageFont.load_default(52))
     for i, line in enumerate([text, "Total due: 1,250 USD by March 31", "Payment by bank transfer",
                               "Thank you for your business"]):
         draw.text((60, 70 + 120 * i), line, fill="black", font=font)
@@ -278,6 +290,15 @@ def test_ocr_skipped_cleanly_without_helper(index_env, tmp_path):
     assert _ocr_state("whiteboard.png") == (1, 0)          # queued, waiting for the helper
     assert _ocr_state("scanned_contract.pdf") == (1, 0)    # no text layer: queued too
     assert _ocr_state("kitchen_renovation_plan.md")[0] == 0
+
+
+def test_a_scan_with_only_a_stamp_as_text_still_gets_ocr(index_env):
+    from test_explain import _write_pdf
+    _write_pdf(index_env / "home" / "stamped_scan.pdf", ["ScannerApp"])
+    _write_pdf(index_env / "home" / "policy.pdf", ["The excess for each claim is NT$ 5,000"])
+    indexer.run(workers=1)
+    assert _ocr_state("stamped_scan.pdf") == (1, 1)
+    assert _ocr_state("policy.pdf") == (0, 1)
 
 
 @pytest.fixture(scope="session")
@@ -322,7 +343,7 @@ def test_ocr_yields_to_new_files(index_env, monkeypatch, ocr_helper):
     indexer.run(workers=1, limit=10)  # --limit skips OCR; the image stays queued
     assert _ocr_state("whiteboard.png")[0] == 1
     indexer.WAKE.touch()  # what the service does when the watcher reports new files
-    indexer.run_ocr(indexer.connect(), config.load(), {}, [], lambda: None, lambda: None, [0.0], [])
+    indexer.run_ocr(indexer.connect(), config.load(), {}, [], lambda: None, lambda: None, [0.0], lambda path: True)
     assert _ocr_state("whiteboard.png")[0] == 1  # paused before touching it
 
 

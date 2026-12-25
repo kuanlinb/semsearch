@@ -10,6 +10,7 @@
  "reranked ": "精排 ",
  "{n} results · ": "{n} 筆 · ",
  "Nothing found. Try describing it differently.": "找不到相關檔案，換個說法試試",
+ "Search failed: {error}": "搜尋失敗：{error}",
  "Cannot reach the search service ({url}); it may still be starting.": "連不到搜尋服務（{url}），可能還在啟動，稍等幾秒再試",
  "Copied: ": "已複製路徑：",
  "Loading index status…": "索引狀態讀取中…",

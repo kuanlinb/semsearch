@@ -21,6 +21,8 @@
   .path { color:var(--sub); font-size:12px; word-break:break-all; margin-top:2px; }
   .snip { font-size:13px; margin-top:4px; }
   .tag { font-size:11px; color:var(--sub); float:right; margin-left:8px; }
+  #cond { color:var(--sub); font-size:13px; margin-top:8px; }
+  #cond a { color:var(--acc); }
 </style>
 </head>
 <body>
@@ -28,6 +30,7 @@
   <h1>SemSearch</h1>
   <div id="status">…</div>
   <input id="q" autofocus>
+  <div id="cond" hidden><span></span> · <a href="#"></a></div>
   <ol id="out"></ol>
 </main>
 <script>
@@ -37,26 +40,33 @@ const lang = parts[0] !== 'zh' ? parts[0]
   : (parts.includes('Hant') || ['TW', 'HK', 'MO'].includes(parts[parts.length - 1]) ? 'zh-Hant' : 'zh-Hans');
 let strings = {};
 const T = (en, args = {}) => Object.entries(args).reduce((s, [k, v]) => s.replaceAll(`{${k}}`, v), strings[en] ?? en);
-const q = document.getElementById('q'), out = document.getElementById('out');
-let timer;
+const q = document.getElementById('q'), out = document.getElementById('out'), chip = document.getElementById('cond');
+let timer, dropCond = false;  // dropCond: search without the time and source words until the text changes
 (lang === 'en' ? Promise.resolve({}) : fetch(`/l10n/${lang}.json`).then(r => r.ok ? r.json() : {}).catch(() => ({})))
   .then(t => {
     strings = t;
     q.placeholder = T('Describe the file or app you are looking for');
+    chip.querySelector('a').textContent = T('Search without these conditions');
     return fetch('/status');
   })
   .then(r => r.json()).then(s => {
-    document.getElementById('status').textContent =
+    if (!s.error) document.getElementById('status').textContent =
       T('{files} items · {chunks} vectors · last update {last}{busy} · {model}', {files: s.files, chunks: s.chunks,
         last: s.last_index || T('not yet'), busy: s.indexing ? T(', updating') : '', model: s.model});
   });
-q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 180); });
+q.addEventListener('input', () => { dropCond = false; clearTimeout(timer); timer = setTimeout(run, 180); });
+chip.querySelector('a').addEventListener('click', e => { e.preventDefault(); dropCond = true; run(); });
 function esc(s) { return s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 async function run() {
-  const v = q.value.trim();
-  if (!v) { out.innerHTML = ''; return; }
-  const r = await (await fetch('/search?n=30&q=' + encodeURIComponent(v))).json();
-  if (q.value.trim() !== v) return;
+  const v = q.value.trim(), all = dropCond;
+  if (!v) { out.innerHTML = ''; chip.hidden = true; return; }
+  const r = await fetch(`/search?n=30&cond=${all ? 0 : 1}&q=` + encodeURIComponent(v)).then(r => r.json())
+    .catch(() => ({error: T('Search service not responding')}));
+  if (q.value.trim() !== v || all !== dropCond) return;
+  const c = r.conditions;
+  chip.hidden = !(c && c.matched);
+  if (c) chip.querySelector('span').textContent = T('Only: {c}', {c: [c.time, c.source].filter(Boolean).join(' · ')});
+  if (r.error) { out.innerHTML = `<li>${esc(T('Search failed: {error}', {error: r.error}))}</li>`; return; }
   out.innerHTML = r.results.map(h => `<li${h.tier === 2 ? ' class="weak"' : ''}>
     <span class="tag">${h.match === 'content' ? T('content · ') : ''}${h.match === 'place' ? T('place') : ''}${h.cloud ? T('cloud · ') : ''}${h.mtime ? new Date(h.mtime * 1000).toLocaleDateString() : ''}</span>
     <div class="name">${h.is_dir ? '📁 ' : ''}${esc(h.name)}</div>

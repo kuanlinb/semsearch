@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -16,6 +17,13 @@ def main():
     url = f"http://127.0.0.1:{config.load()['port']}/search?" + urllib.parse.urlencode({"q": q, "n": 15})
     try:
         r = json.load(urllib.request.urlopen(url, timeout=15))
+    except urllib.error.HTTPError as e:  # the service answered: starting up, or the search failed
+        try:
+            reason = json.load(e)["error"]
+        except (ValueError, KeyError, TypeError):
+            reason = e
+        print(f"Search failed: {reason}")
+        return 1
     except OSError:
         print("Cannot reach the search service. Is the SemSearch app running?")
         return 1

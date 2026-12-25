@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+After the update, documents that older versions may have read wrongly are read again once: text
+files, Word, PowerPoint and Excel files, documents of any kind that had no text, and documents that
+had been given up on. Only the ones whose text changed are embedded again.
+
+- **Two more kinds of older text files are read correctly.** Files that are not UTF-8 are read as Big5
+  if that gives no error, else as GB18030, as before. New are Big5 files with a character only Windows
+  has in it (裏, 恒, €), if the characters around it confirm that, and Japanese (Shift-JIS) files with a
+  few sentences of hiragana. All others are read as before, and some still wrongly: Korean files,
+  Simplified Chinese ones whose bytes are valid Big5 too (often short ones), Japanese ones with little
+  hiragana, and English, German or French text with accents.
+- **Short notes are found by what they say.** A file with fewer than 20 characters of text, such as a
+  phone number or a Wi-Fi password, was found by its name only.
+- **More of Office files is read**: grouped shapes in PowerPoint, headers, footers and tables inside
+  tables in Word, and, in Excel sheets whose stated size is wrong, the cells outside it (still only
+  the first 300 rows). One odd slide no longer empties the whole deck. A deck without any text is no
+  longer found by "slide 1".
+- **Interrupted runs no longer lose documents.** After three runs that were stopped (quitting the
+  app, the memory limit), up to 100 documents were never read. Quitting no longer counts against the
+  documents, nor does a model that does not work when a run starts, and what was being read together
+  when a run was stopped is read one by one the next time. A document counts as tried when it could not
+  be read, was refused by the model, or was being read when the indexer or the model crashed or hung,
+  or on its own when the memory limit was reached; as a quarter of a try when the model had no memory
+  for it, or was still starting. After three tries in all it waits for the next daily retry.
+  A file that could not be opened for a moment used to count as empty. If such a PDF is read by OCR
+  too, before or after it can be opened, both texts are kept.
+- **One bad file no longer ends an index run**: a notebook with half an emoji, or a file whose
+  recorded download address is malformed, stopped every run.
+- **An incomplete answer from llama-server** (optional) no longer drops passages silently.
+- **`exclude_substrings` and `names_only_roots` also match names stored decomposed** (accented names,
+  Japanese kana with dakuten, Korean). The text of such folders was indexed although `config.json`
+  named them; the next full scan removes it. If that is most of the index, a second full scan at
+  least an hour later does, as for other removals. Meanwhile excluded files do not come up in searches
+  or crowd out others there, and neither a search nor an index run reads the contents of files in either
+  kind of folder.
+- **Changed folders are not forgotten** when the index run they started is stopped: each is tried
+  again after 10 minutes, up to three times, and then left to the next full scan.
+- **A failed search says so** in the panel, the browser and `ss`, instead of "Nothing found" or "Cannot
+  reach the search service". The browser page also shows the time and source words it filtered
+  by, with a link to search without them.
+- "recent" limits a search to the last 30 days only before a word for files ("recent files", "recent
+  Word documents", "recent reports") or at the end of the search, not in "recent advances in
+  retrieval" or "recent papers on attention". A named period goes first: "recent reports from the past 7
+  days" means 7 days.
+- The docs state that only roughly the first 10,000 characters of a document, and 300 rows of an Excel
+  sheet, are searchable, and that the default model comes from this repository's releases.
+
 ## 0.1.8 (2026-12-01)
 
 - **Intel Macs are supported** (macOS 13 Ventura or later). They use the last ONNX Runtime

@@ -179,6 +179,8 @@ QUICK_EVERY = 30 * 60  # the indexer upgrades a quick run to a full scan when th
 QUIET = 30  # seconds without file changes (e.g. a finished download) before indexing new files
 MAX_WAIT = 300  # but no longer than this while something keeps writing
 MIN_GAP = 60  # between two runs the watcher starts: each run loads the model
+RETRY_GAP = 10 * 60  # after a run the watcher started did not finish (memory limit, crash)
+MAX_RETRIES = 3  # runs with a folder that did not finish; then the next full scan has to find its changes
 _last_watch_run = [0.0]
 
 _changed = [0.0]  # time of the last file change reported by the watcher
@@ -273,6 +275,9 @@ def _watch():
     next_quick = time.time() + 20  # first run soon: builds the index on a fresh install
     next_access = 0.0
     wake = config.DATA_DIR / "wake"
+    from . import indexer
+    running, retry_at = None, 0.0  # running: (process, folders) of the watcher's last run
+    failures = {}  # folder -> runs with it that did not finish
     while True:
         time.sleep(10)
         try:
@@ -289,11 +294,32 @@ def _watch():
             if _changed[0] and busy:
                 wake.touch()  # ask the running indexer to pause OCR; the change is kept for later
             now = time.time()
+            code = running[0].poll() if running else None
+            if code is not None:
+                dirs, running = running[1], None
+                if code == 0:
+                    failures.clear()
+                else:
+                    if code not in (indexer.EXIT_BUSY, indexer.EXIT_CONFIG):
+                        failures = {d: failures.get(d, 0) + 1 for d in dirs}
+                    if code != indexer.EXIT_BUSY:
+                        retry_at = now + RETRY_GAP
+                    again = [d for d in dirs if failures.get(d, 0) < MAX_RETRIES]
+                    if again:
+                        with _changed_lock:
+                            _changed_dirs.update(again)
+                            _changed[0] = _changed[0] or now
+                            _first_change[0] = _first_change[0] or now
+                    if len(again) < len(dirs):
+                        failures = {d: n for d, n in failures.items() if n < MAX_RETRIES}
+                        print(f"indexing {len(dirs) - len(again)} changed folders did not finish {MAX_RETRIES} times; "
+                              "leaving them to the next full scan", flush=True)
             due = _changed[0] and (now - _changed[0] > QUIET or now - _first_change[0] > MAX_WAIT)
-            if due and not busy and now - _last_watch_run[0] > MIN_GAP:
+            if due and not busy and now - _last_watch_run[0] > MIN_GAP and now >= retry_at:
                 with _changed_lock:
                     dirs = sorted(_changed_dirs)
                 if start_indexer(paths=dirs):
+                    running = indexer_proc, dirs
                     _last_watch_run[0] = now
                     with _changed_lock:
                         _changed_dirs.difference_update(dirs)

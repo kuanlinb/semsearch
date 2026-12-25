@@ -16,6 +16,7 @@ import time
 from . import config
 
 _lib = None
+EXIT = 4  # exit code of an indexer run stopped at its limit
 
 
 def footprint_mb(pid=None):
@@ -69,7 +70,7 @@ def start(role, limit_mb, every=60, min_uptime=600, log=print, exit=os._exit):
             msg = f"{role} is using {mb:.0f} MB, over its {limit_mb} MB limit"
             if role == "indexer":
                 log(msg + "; stopping this run, the next one continues")
-                exit(4)
+                exit(EXIT)
             # Over the limit right after starting usually means the index really grew: a restart
             # would not help, so warn once instead
             if time.time() - started < min_uptime or _recent_restart():

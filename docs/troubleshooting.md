@@ -4,10 +4,21 @@
 
 ## Limitations
 
-- Audio and video are found by name only. OCR reads only the first 5 pages of a scanned PDF,
-  skips images where no line of text is detected (most photos) and files over 40 MB,
-  and a large backlog of images takes several index runs (15 minutes each by default).
-- Indexing speed is bound by the Mac GPU: on an M4, about 200 file names or 8 documents per second.
+- **Only the beginning of a long document is searchable by its text**: at most 30 passages of up to
+  450 characters, roughly the first 10,000 characters. Of an Excel file, only the first 300 rows
+  of each sheet are read, within the same limit. Whatever comes later is not found; the file's name still is.
+  (A PDF that was read by OCR as well, because it could not be opened for a while, can have 30 more.)
+- **Older text files (not UTF-8) are read as Big5, else as GB18030**; the only other encoding recognized
+  is Shift-JIS, from a few sentences of hiragana on. Older Korean files, some Simplified Chinese ones
+  (mostly short ones, whose bytes are valid Big5 too) and files in other encodings come out garbled and
+  are found by name only. Saving such a file as UTF-8 helps.
+- Audio and video are found by name only. OCR reads only the first 5 pages of a scanned PDF, usually
+  leaves out scanned pages in a PDF that has text of its own (behind a typed cover, for example),
+  skips images where no line of text is detected (most photos), images with under 20 characters
+  of text and files over 40 MB, and a large backlog of images takes several index runs (15
+  minutes each by default).
+- Indexing runs on the CPU by default, about 3× slower than PyTorch on the Apple GPU
+  (`"embed_backend": "torch"`), which on an M4 does about 200 file names or 8 documents per second.
 - The app is not notarized: `install.sh` builds it on your Mac (Homebrew ships it already compiled)
   and signs it with a self-signed certificate made on your Mac and kept in its own keychain
   (`semsearch-signing`), so macOS keeps your folder permissions across updates. `./uninstall.sh --all` removes that keychain too.
@@ -91,6 +102,15 @@ uv pip install -p .venv/bin/python -r requirements-dev.txt   # or: .venv/bin/pip
 .venv/bin/python -m pytest tests     # uses a tiny fake embedding model, no download
 .venv/bin/python -m semsearch.indexer --quick
 .venv/bin/python -m semsearch.server     # quit the menu-bar app first: it already runs one
+```
+
+Most tests also run on Linux, for work on indexing and search without a Mac (the app itself needs
+macOS); the macOS-only ones are skipped:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-dev.txt
+.venv/bin/python -m pytest tests
 ```
 
 Logs: `~/.semsearch/server.log`, `~/.semsearch/indexer.log`. If the service or the indexer

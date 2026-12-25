@@ -1,8 +1,14 @@
 import os
 import json
+import signal
 import sqlite3
+import sys
+import urllib.error
+from unicodedata import normalize
 
 import numpy as np
+import pytest
+from test_explain import _write_pdf
 
 from semsearch import config, indexer
 from semsearch.search import Searcher, _scores
@@ -130,7 +136,6 @@ def test_a_one_off_backend_never_wipes_the_index(index_env, monkeypatch):
 def test_model_download_is_checked(tmp_path, monkeypatch):
     import hashlib
 
-    import pytest
     from semsearch import embed
     src = tmp_path / "src"
     src.mkdir()
@@ -388,7 +393,6 @@ def test_latest_ranks_the_newest_version_first_however_old(index_env):
 def test_files_found_by_an_interrupted_run_are_unmarked(index_env, monkeypatch):
     """Third review, 2026-11-10: a run that found the files again but stopped before its cleanup
     (memory limit, crash) left the old mark, so the next glitch removed files that exist."""
-    import pytest
     monkeypatch.setattr(indexer, "MASS_REMOVAL_MIN", 10)
     a = index_env / "a"
     a.mkdir()
@@ -467,10 +471,10 @@ def test_names_only_added_later_drops_the_text(index_env):
     assert "kitchen_renovation_plan.md" in names(), "still found by name"
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the OCR helper runs under macOS taskpolicy")
 def test_ocr_text_only_ever_goes_to_its_own_file(index_env, monkeypatch, tmp_path):
     """A helper answer for another path (a file name with a line break once shifted every
     answer by one) is thrown away instead of being stored as this file's text."""
-    import sys
     helper = tmp_path / "fake-ocr"
     helper.write_text(f"#!{sys.executable}\n"
                       "import json, sys\n"
@@ -499,7 +503,6 @@ def test_decomposed_file_names_match_typed_queries(index_env):
 
 def test_changed_folders_come_through_a_file(index_env, monkeypatch, tmp_path):
     """Tens of thousands of changed folders do not fit on a command line."""
-    import sys
     seen = {}
     monkeypatch.setattr(indexer, "run", lambda **kw: seen.update(kw))
     listing = tmp_path / "changed"
@@ -707,7 +710,7 @@ def test_a_folder_taken_out_of_names_only_under_0_1_7_gets_its_text_back(index_e
     indexer.run(workers=1)
     db = sqlite3.connect(config.DB_PATH)  # 0.1.7: no mark, and no one-time recovery yet
     db.execute("UPDATE files SET content_done=1 WHERE content_done=2")
-    db.execute("DELETE FROM meta WHERE k='names_only_marks'")
+    db.execute("DELETE FROM meta WHERE k='reread_once'")
     db.commit()
     db.close()
     _write_config(names_only_roots=[])
@@ -726,3 +729,705 @@ def test_queued_documents_are_not_read_once_their_folder_is_names_only(index_env
     _write_config(names_only_roots=[str(index_env / "home")])
     indexer.run(workers=1, quick=True)
     assert _text_chunks("kitchen_renovation_plan.md") == 0
+
+
+@pytest.mark.parametrize("disk, typed", [("NFD", "NFC"), ("NFC", "NFD")])
+def test_folder_settings_match_decomposed_names(index_env, disk, typed):
+    """macOS often stores names decomposed (NFD), what people type in config.json is composed (NFC)."""
+    folder = index_env / normalize(disk, "privé")
+    folder.mkdir()
+    (folder / "secret_diary.txt").write_text("Dear diary, nobody may read this. " * 3)
+    typed = normalize(typed, str(folder))
+    indexer.run(workers=1)
+    assert _text_chunks("secret_diary.txt") == 1
+    _write_config(names_only_roots=[typed])
+    for _ in range(2):
+        indexer.run(workers=1)
+    assert "secret_diary.txt" in names() and _text_chunks("secret_diary.txt") == 0
+    _write_config(names_only_roots=[], exclude_substrings=[typed])
+    indexer.run(workers=1)
+    assert "secret_diary.txt" not in names() and "kitchen_renovation_plan.md" in names()
+
+
+def test_watched_changes_under_a_decomposed_root(tmp_path):
+    root = normalize("NFC", f"{tmp_path}/Présentations")
+    seen = normalize("NFD", root)  # what the watcher reports
+    assert indexer.change_target(f"{seen}/2026/a.txt", [root]) == f"{root}/2026"
+    assert indexer.change_target(f"{seen}/a.txt", [root]) == root
+    assert indexer.change_target(seen, [root]) is None
+
+
+# ---- documents that cannot be read, and runs that are stopped ----
+
+class _Killed(BaseException):
+    """Stands in for the process dying on the spot (out of memory, a crash in native code)."""
+
+
+def _tries():
+    """{name: tries} of the documents that still wait to be read."""
+    db = sqlite3.connect(config.DB_PATH)
+    out = dict(db.execute("SELECT name, content_tries FROM files WHERE content_done=0 AND is_dir=0"))
+    db.close()
+    return out
+
+
+def _sql(*statements):
+    db = sqlite3.connect(config.DB_PATH)
+    for s in statements:
+        db.execute(s)
+    db.commit()
+    db.close()
+
+
+def _queue_again():
+    """Every document waits to be read, as after an interrupted run; the names are in the index."""
+    _sql("DELETE FROM chunks WHERE kind=1", "DELETE FROM chunks_fts WHERE rowid NOT IN (SELECT id FROM chunks)",
+         "UPDATE files SET content_done=0, content_tries=0 WHERE is_dir=0")
+
+
+def _a_day_later():
+    _sql("UPDATE meta SET v = v - 90000 WHERE k='given_up_retry'")
+
+
+def _garden_notes(index_env, n):
+    for i in range(n):
+        (index_env / "home" / f"note_{i}.md").write_text(f"Note number {i} about the garden. " * 3)
+
+
+def _run_main(monkeypatch):
+    """The exit code of a run started as the app does."""
+    monkeypatch.setattr(sys, "argv", ["indexer", "--workers", "1"])
+    monkeypatch.setattr(indexer, "_exit_code", [143])
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        indexer.main()
+    except SystemExit as e:
+        return e.code
+    finally:
+        signal.signal(signal.SIGTERM, old)
+
+
+def _on_commit(monkeypatch, call):
+    """call(db) after every commit of the indexer: what is stored when a run is stopped right there."""
+    class Connection(sqlite3.Connection):
+        def commit(self):
+            super().commit()
+            if self.execute("SELECT 1 FROM sqlite_master WHERE name='files'").fetchone():
+                call(self)
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: real(*a, **{"factory": Connection, **kw}))
+
+
+def test_quitting_does_not_count_as_a_failed_try(index_env, monkeypatch):
+    def quit_app(db):  # right after the try was stored
+        if db.execute("SELECT 1 FROM files WHERE content_tries > 0").fetchone():
+            os.kill(os.getpid(), signal.SIGTERM)
+    with monkeypatch.context() as m:
+        _on_commit(m, quit_app)
+        for _ in range(3):  # after the first one, documents are read one by one
+            assert _run_main(m) == 143
+    assert len(_tries()) == 2 and max(_tries().values()) <= 0
+
+
+class _Crash:
+    """Ends the worker process that receives it, and calls `then` in the one that gets it next."""
+    def __init__(self, then):
+        self.calls = [(os._exit, (1,)), then]
+
+    def __reduce__(self):
+        return self.calls.pop(0)
+
+
+def _crash_the_worker(monkeypatch, then=(os._exit, (1,))):
+    """In every batch, so that its documents are read again one by one."""
+    real = indexer._extract_batch
+    monkeypatch.setattr(indexer, "_extract_batch", lambda pool, jobs, *args, **kw: real(
+        pool, [(_Crash(then), *jobs[0][1:]), *jobs], *args, **kw))
+
+
+def test_quitting_during_a_retry_leaves_no_worker_behind(index_env, monkeypatch):
+    """The indexer waited for one that hung, and no other indexer could start."""
+    import time
+    from concurrent.futures import Future
+    from multiprocessing import active_children
+    real = Future.result
+    _crash_the_worker(monkeypatch, then=(time.sleep, (60,)))
+    monkeypatch.setattr(Future, "result", lambda self, timeout=None: sys.exit(143) if timeout else real(self))
+    with pytest.raises(SystemExit):
+        indexer.run(workers=1)
+    for p in active_children():
+        p.join(5)
+    assert not active_children()
+
+
+def test_the_memory_limit_ends_a_run_as_quitting_does(index_env, monkeypatch):
+    from semsearch import memguard
+    limit = {}
+    monkeypatch.setattr(memguard, "start", lambda *a, exit=None, **kw: limit.update(exit=exit))
+    monkeypatch.setattr(indexer, "_extract_batch", lambda *a, **kw: limit["exit"](4))
+    assert _run_main(monkeypatch) == 4
+    assert len(_tries()) == 2 and max(_tries().values()) <= 0
+
+
+def test_the_memory_limit_ends_a_run_that_does_not_react(monkeypatch):
+    codes = []
+    monkeypatch.setattr(os, "_exit", codes.append)
+    monkeypatch.setattr(indexer, "_exit_code", [143])
+    old = signal.signal(signal.SIGTERM, lambda *_: None)
+    try:
+        indexer._stop_run(4, grace=0.01)
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert codes == [4]
+
+
+def test_runs_that_stop_at_the_memory_limit_still_get_on(index_env, monkeypatch):
+    """After a batch that was too much, documents are read one by one."""
+    _garden_notes(index_env, 60)
+    (index_env / "home" / "a_big_one.md").write_text("Reading this alone is too much already. " * 3)
+    real = indexer._extract_batch
+
+    def extract_batch(pool, jobs, *args, **kw):
+        if len(jobs) > 50 or any("a_big_one" in j[0] for j in jobs):
+            raise SystemExit(4)
+        return real(pool, jobs, *args, **kw)
+    monkeypatch.setattr(indexer, "_extract_batch", extract_batch)
+    for _ in range(4):
+        with pytest.raises(SystemExit):
+            indexer.run(workers=1)
+    indexer.run(workers=1)
+    assert _tries() == {"a_big_one.md": 3} and _text_chunks("note_59.md") == 1
+
+
+def test_a_document_that_kills_the_indexer_is_left_out_alone(index_env, monkeypatch):
+    (index_env / "home" / "a_bomb.md").write_text("Reading this ends the process. " * 3)
+    real = indexer._extract_batch
+
+    def extract_batch(pool, jobs, *args, **kw):
+        if any("a_bomb" in j[0] for j in jobs):
+            raise _Killed
+        return real(pool, jobs, *args, **kw)
+    monkeypatch.setattr(indexer, "_extract_batch", extract_batch)
+    for _ in range(3):
+        with pytest.raises(_Killed):
+            indexer.run(workers=1)
+    indexer.run(workers=1)
+    assert _tries() == {"a_bomb.md": 3}
+    assert _text_chunks("kitchen_renovation_plan.md") and _text_chunks("bank_statement_2026.txt")
+
+
+def test_new_text_and_a_new_version_are_stored_together(index_env, monkeypatch):
+    """A run stopped between the two left the search service with the old text."""
+    seen = []
+    _on_commit(monkeypatch, lambda db: seen.append((
+        db.execute("SELECT count(*), max(id) FROM chunks").fetchone(),
+        db.execute("SELECT v FROM meta WHERE k='version'").fetchone())))
+    indexer.run(workers=1)
+    assert len({chunks for chunks, _ in seen}) == 3  # none, names, text
+    for (before, old), (after, new) in zip(seen, seen[1:]):
+        assert before == after or old != new
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("http://127.0.0.1:9940/v1/embeddings", code, "no", {}, None)
+
+
+def _failing_model(monkeypatch, fails, error, stays_down=False):
+    """A model that raises error for texts that fail; with stays_down for all others after that too,
+    until the returned list is cleared. The list has the texts of the calls that failed."""
+    from semsearch import embed
+    real, failed = embed.encode, []
+
+    def encode(texts, *args, **kw):
+        if stays_down and failed or fails(texts):
+            failed.append(texts)
+            raise error
+        return real(texts, *args, **kw)
+    monkeypatch.setattr(embed, "encode", encode)
+    return failed
+
+
+def _poison(texts):
+    return any("POISON" in t for t in texts)
+
+
+def test_a_broken_model_is_not_blamed_on_the_documents(index_env, monkeypatch):
+    indexer.run(workers=1)
+    _queue_again()
+    with monkeypatch.context() as m:
+        _failing_model(m, lambda texts: True, ConnectionError("llama-server stopped"))
+        for _ in range(4):
+            with pytest.raises(ConnectionError):
+                indexer.run(workers=1)
+    assert set(_tries().values()) == {0}
+    indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") == 1 and not _tries()
+
+
+@pytest.mark.parametrize("error", [_http_error(400), _http_error(500), ValueError("bad input")])
+def test_refused_documents_do_not_keep_the_others_waiting(index_env, monkeypatch, error):
+    """Five in a row ended every run."""
+    for i in range(6):
+        (index_env / "home" / f"odd_{i}.md").write_text(f"POISON number {i} for the model. " * 3)
+    _failing_model(monkeypatch, _poison, error)
+    indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") and _text_chunks("bank_statement_2026.txt")
+    assert _tries() == {f"odd_{i}.md": 1 for i in range(6)} and _meta("last_full")
+
+
+def test_a_document_that_breaks_the_model_server_does_not_block_the_others(index_env, monkeypatch):
+    (index_env / "home" / "a_bomb.md").write_text("POISON for the model. " * 3)
+    down = _failing_model(monkeypatch, _poison, ConnectionResetError("llama-server crashed"), stays_down=True)
+    for _ in range(3):
+        with pytest.raises(ConnectionResetError):
+            indexer.run(workers=1)
+        down.clear()  # started again
+    indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") and _text_chunks("bank_statement_2026.txt")
+    assert _tries() == {"a_bomb.md": 3}
+
+
+def test_a_batch_that_is_too_much_for_the_model_is_read_one_by_one(index_env, monkeypatch):
+    """Every run began with the same documents again and got nowhere."""
+    _garden_notes(index_env, 40)
+    indexer.run(workers=1)
+    _queue_again()
+    down = _failing_model(monkeypatch, lambda texts: len(texts) > 32, _http_error(503), stays_down=True)
+    with pytest.raises(urllib.error.HTTPError):
+        indexer.run(workers=1)
+    assert len(_tries()) == 42 and max(_tries().values()) <= 0
+    down.clear()
+    indexer.run(workers=1)
+    assert not _tries() and _text_chunks("note_39.md") == 1
+
+
+@pytest.mark.parametrize("error, stays_down", [(_http_error(503), False), (RuntimeError("Failed to allocate memory"), True)])
+def test_a_document_the_model_is_never_ready_for(index_env, monkeypatch, error, stays_down):
+    """Hardly its fault, so it gets more tries than others, but not one in every run for good."""
+    (index_env / "home" / "big.md").write_text("POISON for the model. " * 3)
+    indexer.run(workers=1)
+    _garden_notes(index_env, 3)  # after big.md in the index
+    indexer.run(workers=1)
+    _queue_again()
+    failed = _failing_model(monkeypatch, _poison, error, stays_down)
+
+    def run():
+        failed.clear()
+        try:
+            indexer.run(workers=1)
+        except type(error):
+            assert stays_down
+    for _ in range(3):
+        run()
+    assert _tries().keys() == {"big.md"} and _tries()["big.md"] <= 1, "one bad hour does not leave it out"
+    for _ in range(13):
+        run()
+    assert not failed and _tries() == {"big.md": 3}
+
+
+def _read_in_this_process(monkeypatch):
+    """So that a test can make reading fail."""
+    monkeypatch.setattr(os, "nice", lambda n: None)
+    monkeypatch.setattr(indexer, "_extract_batch",
+                        lambda pool, jobs, *args, **kw: (dict(map(indexer._extract_job, jobs)), pool))
+
+
+def test_a_file_that_cannot_be_read_is_tried_three_times_and_then_once_a_day(index_env, monkeypatch):
+    from semsearch import extract
+    real, locked = extract._read_text, True
+
+    def read_text(path, **kw):
+        if locked and path.name == "bank_statement_2026.txt":
+            raise PermissionError(1, "Operation not permitted")
+        return real(path, **kw)
+    _read_in_this_process(monkeypatch)
+    monkeypatch.setattr(extract, "_read_text", read_text)
+    for _ in range(4):
+        indexer.run(workers=1)
+    assert _tries() == {"bank_statement_2026.txt": 3} and _text_chunks("kitchen_renovation_plan.md") == 1
+    _a_day_later()
+    indexer.run(workers=1)
+    locked = False
+    indexer.run(workers=1)
+    assert _tries() == {"bank_statement_2026.txt": 3}
+    _a_day_later()
+    indexer.run(workers=1)
+    assert _text_chunks("bank_statement_2026.txt") == 1 and not _tries()
+
+
+def test_missing_vectors_never_cost_a_passage(index_env, monkeypatch):
+    from semsearch import embed
+    (index_env / "home" / "long.md").write_text(
+        "\n".join(f"Paragraph {i} about the garden and the old shed." for i in range(16)))
+    indexer.run(workers=1)
+    _sql("UPDATE files SET content_done=0 WHERE name='long.md'", "UPDATE chunks SET text='before: ' || text WHERE kind=1")
+    real = embed.encode
+    with monkeypatch.context() as m:
+        m.setattr(embed, "encode", lambda texts, *a, **kw: real(texts, *a, **kw)[:1])
+        indexer.run(workers=1)
+    assert _tries() == {"long.md": 1} and _text("long.md").count("before: ") == 2, "what it had stays"
+    indexer.run(workers=1)
+    assert _text_chunks("long.md") == 2
+
+
+def test_an_incomplete_answer_from_llama_server_is_an_error(monkeypatch):
+    from semsearch import imagevec
+    answer = [{"index": 0, "embedding": [1, 0]}, {"index": 1, "embedding": [0, 1]}]
+    monkeypatch.setattr(imagevec, "_post", lambda *a, **kw: {"data": answer})
+    assert imagevec.embed_texts(["a", "b"]).shape == (2, 2)
+    with pytest.raises(ValueError):
+        imagevec.embed_texts(["a", "b", "c"])
+
+
+# ---- the first run after an upgrade ----
+
+def _as_before_the_upgrade(*statements):
+    _sql(*statements, "DELETE FROM chunks_fts WHERE rowid NOT IN (SELECT id FROM chunks)",
+         "DELETE FROM meta WHERE k IN ('reread_once', 'names_only_marks')")
+
+
+def _stored(name, text):
+    """SQL that makes this the text of a file without any."""
+    return f"INSERT INTO chunks(file_id, kind, text, vec) SELECT id, 1, '{text}', x'00' FROM files WHERE name='{name}'"
+
+
+def _text(name):
+    db = sqlite3.connect(config.DB_PATH)
+    rows = db.execute("SELECT c.text FROM chunks c JOIN files f ON f.id=c.file_id WHERE c.kind=1 AND f.name=? "
+                      "ORDER BY c.id", (name,)).fetchall()
+    db.close()
+    return "\n".join(r[0] for r in rows)
+
+
+def _record_reads(monkeypatch):
+    """The names of the documents that are read from now on."""
+    read, real = [], indexer._extract_batch
+    monkeypatch.setattr(indexer, "_extract_batch", lambda pool, jobs, *a, **kw: read.extend(
+        os.path.basename(j[0]) for j in jobs) or real(pool, jobs, *a, **kw))
+    return read
+
+
+def test_files_read_wrongly_before_an_upgrade_are_read_again_once(index_env, monkeypatch):
+    """Only the ones whose text changes are embedded again."""
+    import docx
+
+    from semsearch import embed
+    home = index_env / "home"
+    (home / "short.txt").write_text("B2")
+    (home / "empty.txt").write_text("")
+    (home / "given_up.txt").write_text("Read by no run so far, as three were interrupted.")
+    _write_pdf(home / "seat.pdf", ["AB1234"])
+    d = docx.Document()
+    d.add_paragraph("The whole text of the form")
+    d.save(str(home / "form.docx"))
+    indexer.run(workers=1)
+    _as_before_the_upgrade(
+        "UPDATE chunks SET text='garbled' WHERE kind=1 AND file_id IN "
+        "(SELECT id FROM files WHERE name IN ('bank_statement_2026.txt', 'form.docx'))",
+        "DELETE FROM chunks WHERE kind=1 AND file_id IN "
+        "(SELECT id FROM files WHERE name IN ('short.txt', 'given_up.txt', 'seat.pdf'))",
+        "UPDATE files SET content_done=0, content_tries=3 WHERE name='given_up.txt'")
+    read, embedded, real = _record_reads(monkeypatch), [], embed.encode
+    monkeypatch.setattr(embed, "encode", lambda texts, *a, **kw: embedded.extend(texts) or real(texts, *a, **kw))
+    for _ in range(2):
+        indexer.run(workers=1)
+    assert sorted(read) == ["bank_statement_2026.txt", "empty.txt", "form.docx", "given_up.txt",
+                            "kitchen_renovation_plan.md", "seat.pdf", "short.txt"]
+    assert len([t for t in embedded if t != "hello"]) == 5, embedded  # "hello": is the model working?
+    assert _text("short.txt") == "B2" and _text("seat.pdf") == "AB1234" and not _tries()
+    assert "Monthly bank" in _text("bank_statement_2026.txt") and "whole text" in _text("form.docx")
+
+
+def test_reading_a_file_again_never_loses_its_text(index_env, monkeypatch):
+    indexer.run(workers=1)
+    _as_before_the_upgrade()
+    monkeypatch.setattr(indexer, "_extract_batch", lambda pool, jobs, *a, **kw: ({}, pool))
+    indexer.run(workers=1)
+    assert _text_chunks("kitchen_renovation_plan.md") == 1
+    assert _tries() == {"kitchen_renovation_plan.md": 1, "bank_statement_2026.txt": 1}, "tried again later"
+
+
+def test_the_upgrade_drops_slide_labels_but_no_text(index_env):
+    """Both decks are read as empty now."""
+    from pptx import Presentation
+    prs = Presentation()
+    for _ in range(2):
+        prs.slides.add_slide(prs.slide_layouts[6])
+    for name in ("pictures.pptx", "lesson.pptx"):
+        prs.save(str(index_env / "home" / name))
+    indexer.run(workers=1)
+    _as_before_the_upgrade(_stored("pictures.pptx", "[slide 1] \n[slide 2]"), _stored("lesson.pptx", "[slide 1] French accents"))
+    indexer.run(workers=1)
+    assert _text("pictures.pptx") == "" and _text("lesson.pptx") == "[slide 1] French accents"
+
+
+# ---- scanned PDFs: the text layer and OCR ----
+
+CONTRACT = "Insurance contract between the owner of the house and the company\nEverything is covered"
+MANIFEST = "Warehouse shipment manifest\n" + "\n".join(f"Parcel {n}" for n in range(18041321, 18041381))
+INVOICES = [f"Invoice {n} paid" for n in range(31187, 31247)]  # ten on each of six pages
+
+
+def _ocr_helper(monkeypatch, folder, text):
+    """An OCR helper that reads this text in every file, also where there is no macOS taskpolicy."""
+    helper = folder / "fake-ocr"
+    helper.write_text(f"#!{sys.executable}\nimport json, sys\nfor line in sys.stdin:\n"
+                      f"    print(json.dumps({{'path': line.rstrip('\\n'), 'text': {text!r}}}), flush=True)\n")
+    (folder / "taskpolicy").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    for f in (helper, folder / "taskpolicy"):
+        f.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}:{os.environ['PATH']}")
+    monkeypatch.setattr(indexer, "OCR_BIN", helper)
+
+
+def _scan_before_the_upgrade(index_env, monkeypatch, *statements, text_layer):
+    """scan.pdf had no text, so it waits for OCR; read again, its text layer says this."""
+    from semsearch import extract
+    (index_env / "home" / "scan.pdf").write_bytes(b"%PDF-1.4 a scan")
+    _read_in_this_process(monkeypatch)
+    monkeypatch.setitem(extract.HANDLERS, ".pdf", lambda path: "")
+    indexer.run(workers=1)
+    _as_before_the_upgrade(*statements)
+    monkeypatch.setitem(extract.HANDLERS, ".pdf", lambda path: text_layer)
+
+
+def test_a_broken_pdf_goes_to_ocr_after_the_last_try(index_env):
+    (index_env / "home" / "broken.pdf").write_bytes(b"%PDF-1.4 not really a pdf")
+    for state in (0, 0, 1):
+        indexer.run(workers=1)
+        db = sqlite3.connect(config.DB_PATH)
+        assert db.execute("SELECT ocr_state FROM files WHERE name='broken.pdf'").fetchone()[0] == state
+        db.close()
+
+
+@pytest.mark.parametrize("ocr_first", [False, True])
+@pytest.mark.parametrize("own, ocr, kept", [
+    ("Warehouse shipment manifest", MANIFEST, "Parcel 18041373"),
+    ("\n".join(INVOICES), "\n".join(INVOICES[:50]), "Invoice 31246"),
+    ("\n".join(["AB1234"] * 4), CONTRACT, "Everything is covered"),
+    ("Rental agreement, signed copy", "Rental agreement, signed c0py\n" + CONTRACT, "signed copy")],
+    ids=["list of numbers", "sixth page", "stamps", "typed cover"])
+def test_neither_ocr_nor_the_text_of_a_pdf_replaces_the_other(index_env, monkeypatch, tmp_path, own, ocr, kept, ocr_first):
+    """A PDF that could not be read for a while: its own text and OCR come in either order."""
+    done = ["UPDATE files SET ocr_state=2, content_done=0 WHERE name='scan.pdf'", _stored("scan.pdf", ocr)]
+    _scan_before_the_upgrade(index_env, monkeypatch, *(done if ocr_first else []), text_layer=own)
+    _ocr_helper(monkeypatch, tmp_path, ocr)
+    for _ in range(2):
+        indexer.run(workers=1)
+        assert kept in _text("scan.pdf") and _text("scan.pdf").count("Everything is covered") <= 1
+
+
+# ---- excluded files that are still in the index, and files that moved ----
+
+def test_the_indexer_never_reads_excluded_files_still_in_the_index(index_env, monkeypatch):
+    from semsearch import conditions, imagevec
+    folder = index_env / "locked"
+    folder.mkdir()
+    for i in range(12):
+        (folder / f"secret_{i}.txt").write_text("B2")
+    (folder / "photo.png").write_bytes(b"x")
+    indexer.run(workers=1)
+    _as_before_the_upgrade("DELETE FROM chunks WHERE kind=1", "UPDATE files SET src=NULL")
+    monkeypatch.setattr(indexer, "MASS_REMOVAL_MIN", 5)  # so many that they are not removed at once
+    _write_config(exclude_substrings=["/locked"], image_search=True)
+    read, opened = _record_reads(monkeypatch), []
+    monkeypatch.setattr(conditions, "read_source", lambda path: opened.append(path) or "")
+    monkeypatch.setattr(imagevec, "available", lambda: True)
+    monkeypatch.setattr(imagevec, "image_vector", lambda path: opened.append(path) or np.ones(4, np.float32))
+    indexer.run(workers=1)
+    assert "secret_3.txt" in names(), "kept until a later scan agrees"
+    assert sorted(read) == ["bank_statement_2026.txt", "kitchen_renovation_plan.md"]
+    assert opened and not [p for p in opened if "locked" in p]
+    _write_config(roots=[str(index_env / "home")])
+    _as_before_the_upgrade()
+    read.clear()
+    indexer.run(workers=1)
+    assert read == ["kitchen_renovation_plan.md"], "nor those of a folder taken out of roots"
+
+
+def test_a_search_does_not_open_excluded_files(index_env, monkeypatch):
+    from semsearch import search
+    (index_env / "locked").mkdir()
+    _write_pdf(index_env / "locked" / "divorce.pdf", ["Divorce settlement draft zebra"])
+    _write_pdf(index_env / "home" / "zoo.pdf", ["The zebra at the zoo sleeps all day"])
+    indexer.run(workers=1)
+    opened = []
+    monkeypatch.setattr(search, "_pdf_page", lambda path, *a: opened.append(os.path.basename(path)))
+    s = Searcher()
+
+    def found():
+        opened.clear()
+        return {r["name"] for r in s.search("zebra", group=False)["results"]} & {"zoo.pdf", "divorce.pdf"}
+    assert found() == {"zoo.pdf", "divorce.pdf"} == set(opened)
+    _write_config(exclude_substrings=["/locked"])
+    assert found() == {"zoo.pdf"} == set(opened)
+    _write_config(names_only_roots=[str(index_env / "home")])
+    assert "zoo.pdf" in found() and "zoo.pdf" not in opened
+    _write_config(exclude_substrings=[], names_only_roots=[])
+    assert found() == {"zoo.pdf", "divorce.pdf"}, "allowed again"
+
+
+def test_excluded_files_do_not_crowd_the_others_out(index_env, monkeypatch):
+    """They are newer, or match better, than the only one that is allowed."""
+    import time
+
+    from semsearch import imagevec
+    folder, now = index_env / "locked", time.time()
+    folder.mkdir()
+    for i in range(501):
+        (folder / f"letter_{i}.pdf").write_bytes(b"x")
+    for i in range(210):
+        (folder / f"zoo_{i}.txt").write_text("zebra zebra zebra zebra")
+    (index_env / "home" / "allowed.pdf").write_bytes(b"x")
+    (index_env / "home" / "trip.md").write_text("We saw a lion, an elephant and in the end one zebra. " + "It rained. " * 30)
+    for name, days in (("home/allowed.pdf", 3), ("home/trip.md", 60), ("home/kitchen_renovation_plan.md", 60),
+                       ("finance/bank_statement_2026.txt", 60), ("home", 60), ("finance", 60)):
+        os.utime(index_env / name, (now - days * 86400,) * 2)
+    indexer.run(workers=1)
+    s = Searcher()
+    _write_config(exclude_substrings=["/locked"])
+
+    def search(query):
+        out = s.search(query, n=100, group=False)
+        return [r["name"] for r in out["results"]], out.get("conditions")
+    assert search("pdf")[0] == ["allowed.pdf"]
+    found, cond = search("the past 7 days")
+    assert found == ["allowed.pdf"] and cond["matched"] == 1
+    db = s._db()
+    fid = {name: f for f, name in db.execute("SELECT id, name FROM files")}
+    fetched = []
+    db.row_factory = lambda cursor, row: fetched.append(row) or row
+    assert s._keyword(db, "zebra")[fid["trip.md"]][1]
+    assert len(fetched) == 1, "the excluded ones are not even loaded"
+    db.close()
+    # the two optional lists: the excluded ones are closer to every query
+    s.img_ids = s.g_fids = np.array([fid["allowed.pdf"], *(f for name, f in fid.items() if name.startswith("letter"))])
+    s.img_mat = s.g_mat = np.array([[.5, 0]] + [[1, 0]] * 501, np.float32)
+    monkeypatch.setattr(imagevec, "query_vector", lambda q: np.array([1, 0], np.float32))
+    assert [f for f, _ in s._image_scores("a letter")] == [fid["allowed.pdf"]] == s._gemma_list("a letter", [])
+
+
+def test_an_app_comes_back_when_its_folder_is_no_longer_excluded(index_env):
+    for app in ("tools/Beacon.app", "Paper.app"):
+        (index_env / app).mkdir(parents=True)
+    indexer.run(workers=1)
+    _write_config(exclude_substrings=["/tools"])
+    s = Searcher()
+
+    def apps():
+        return {r["name"] for r in s.search("Beacon app", group=False)["results"]}
+    assert apps() == {"Paper.app"}
+    _write_config(exclude_substrings=[])
+    assert apps() == {"Beacon.app", "Paper.app"}
+
+
+def test_the_reranker_reads_only_the_files_own_text(index_env, monkeypatch):
+    """The number of a passage that is gone goes to the next new one, maybe of an excluded file."""
+    indexer.run(workers=1)
+    s = Searcher()
+    _sql("DELETE FROM chunks WHERE kind=1 AND file_id=(SELECT id FROM files WHERE name='bank_statement_2026.txt')",
+         "UPDATE chunks SET file_id=(SELECT id FROM files WHERE name='bank_statement_2026.txt'), "
+         "text='The secret of another file' WHERE kind=1")
+    _write_config(exclude_substrings=["/finance"])
+    read = []
+    s.remote = "http://127.0.0.1:1"
+    monkeypatch.setattr(s, "_remote_scores", lambda q, texts: read.extend(texts) or [0.0] * len(texts))
+    s.search("kitchen renovation plan")
+    assert read and not [t for t in read if "secret" in t]
+
+
+def _move_away(root, name):
+    """root/old moves under an excluded folder, with a link left in its place, and changes there."""
+    (root / "locked").mkdir()
+    (root / "old").rename(root / "locked" / "old")
+    (root / "old").symlink_to(root / "locked" / "old")
+    (root / "locked" / "old" / name).write_text("The secret written after the move. " * 3)
+
+
+def test_nothing_is_read_through_a_symlink(index_env, monkeypatch, tmp_path):
+    from semsearch import conditions
+    (index_env / "old").mkdir()
+    (index_env / "old" / "notes.txt").write_text("Plain notes from before the move. " * 3)
+    indexer.run(workers=1)
+    _move_away(index_env, "notes.txt")
+    _write_config(exclude_substrings=["/locked"])
+    _as_before_the_upgrade("UPDATE files SET src=NULL")
+    read, sources = _record_reads(monkeypatch), []
+    monkeypatch.setattr(conditions, "read_source", lambda path: sources.append(path) or "")
+    indexer.run(workers=1, quick=True)  # there are no hot_roots: this scan does not come across the link
+    indexer.run(workers=1, paths=[str(index_env / "old")])
+    assert "Plain notes" in _text("notes.txt")
+    assert sorted(read) == ["bank_statement_2026.txt", "kitchen_renovation_plan.md"]
+    assert not [p for p in sources if "/old/" in p]
+    link = tmp_path / "link"  # the folder to index may itself be a link
+    link.symlink_to(index_env / "home")
+    _write_config(roots=[str(link)])
+    assert indexer._readable(config.load())(str(link / "kitchen_renovation_plan.md"))
+
+
+def test_a_queued_document_that_moves_during_a_run_is_not_read_through_a_link(index_env, monkeypatch):
+    _write_config(exclude_substrings=["/locked"])
+    indexer.run(workers=1)
+    (index_env / "old").mkdir()
+    (index_env / "old" / "last.txt").write_text("Plain notes from before the move. " * 3)
+    indexer.run(workers=1)
+    _queue_again()
+    _sql("UPDATE files SET content_tries=-1 WHERE is_dir=0")  # read one by one
+    real, read = indexer._extract_batch, []
+
+    def extract_batch(pool, jobs, *args, **kw):
+        if not read:
+            _move_away(index_env, "last.txt")
+        read.extend(os.path.basename(j[0]) for j in jobs)
+        return real(pool, jobs, *args, **kw)
+    monkeypatch.setattr(indexer, "_extract_batch", extract_batch)
+    indexer.run(workers=1, quick=True)
+    assert len(read) == 2 and _tries().keys() == {"last.txt"}
+
+
+def test_a_document_that_moves_before_it_is_retried_is_not_read_through_a_link(index_env, monkeypatch):
+    """A worker crashed or hung: the rest of the batch is read again one by one, maybe minutes later."""
+    _write_config(exclude_substrings=["/locked"])
+    (index_env / "old").mkdir()
+    (index_env / "old" / "last.txt").write_text("Plain notes from before the move. " * 3)
+    indexer.run(workers=1)
+    _queue_again()
+    kill_pool = indexer._kill_pool
+
+    def move_and_kill(pool):
+        if not (index_env / "locked").exists():
+            _move_away(index_env, "last.txt")
+        kill_pool(pool)
+    _crash_the_worker(monkeypatch)
+    monkeypatch.setattr(indexer, "_kill_pool", move_and_kill)
+    indexer.run(workers=1, quick=True)
+    assert _text("last.txt") == "" and _tries().keys() == {"last.txt"}
+
+
+@pytest.mark.parametrize("step", ["ocr", "images"])
+def test_a_queued_image_that_moves_during_a_run_is_not_read_through_a_link(index_env, monkeypatch, tmp_path, step):
+    from semsearch import imagevec
+    (index_env / "old").mkdir()
+    for path, mtime in (("home/first.png", 2e9), ("old/last.png", 1e9)):  # OCR reads the newest first
+        (index_env / path).write_bytes(b"x")
+        os.utime(index_env / path, (mtime, mtime))
+        indexer.run(workers=1)  # neither OCR nor the image model is there yet
+    read, real = [], json.loads
+
+    def moved(path):
+        if not read:
+            _move_away(index_env, "last.png")
+        read.append(os.path.basename(path))
+
+    def answer(s):
+        if '"path"' in s:  # from the OCR helper
+            moved(real(s)["path"])
+        return real(s)
+    _write_config(exclude_substrings=["/locked"], image_search=step == "images")
+    if step == "ocr":
+        _ocr_helper(monkeypatch, tmp_path, CONTRACT)
+        monkeypatch.setattr(indexer.json, "loads", answer)
+    monkeypatch.setattr(imagevec, "available", lambda: True)
+    monkeypatch.setattr(imagevec, "image_vector", lambda path: moved(path) or np.ones(4, np.float32))
+    indexer.run(workers=1, quick=True)
+    assert read == ["first.png"]
