@@ -113,6 +113,7 @@ struct Hit: Decodable {
 struct Conditions: Decodable {
     let time: String?
     let source: String?
+    let matched: Int?   // files that fit; with 0 the service searched without them
 }
 
 struct SearchResponse: Decodable {
@@ -622,7 +623,7 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
                 case "y":
                     self.quickLook(); return nil
                 case "o":
-                    self.openSelected(); return nil
+                    self.whenFresh { [weak self] in self?.openSelected() }; return nil
                 case "f":
                     self.searchInFinder(); return nil
                 case let k? where k.count == 1 && ("1"..."6").contains(k):
@@ -679,12 +680,17 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
     func hide() {
         indexTimer?.invalidate()
         indexTimer = nil
+        waiting = nil
         panel.orderOut(nil)
     }
 
     // MARK: Indexing progress
 
     func refreshIndexStatus() {
+        if let text = (NSApp.delegate as? AppDelegate)?.downloading() {  // the service answers only after it
+            showIndexStatus(text, nil)
+            return
+        }
         URLSession.shared.dataTask(with: URL(string: serverURL + "/status")!) { [weak self] data, _, _ in
             var text: String?, frac: Double?
             if let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -732,11 +738,29 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
         requery()
     }
 
-    func requery() {
+    // Return pressed before the results for the typed text are there works on the first one when they
+    // arrive, not on a row of the search before
+    var searchRound = 0
+    var fresh = false
+    var waiting: (() -> Void)?
+
+    func whenFresh(_ action: @escaping () -> Void) {
+        if fresh { action() } else { waiting = action }
+    }
+
+    func startRound() {
+        searchRound += 1  // replies to earlier requests are ignored
+        fresh = false
+        waiting = nil
         pending?.cancel()
         pendingFine?.cancel()
+        task?.cancel()
         fineTask?.cancel()
         lastFineQuery = ""
+    }
+
+    func requery() {
+        startRound()
         let q = field.stringValue
         let w = DispatchWorkItem { [weak self] in self?.run(q, fine: false) }
         pending = w
@@ -801,10 +825,7 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
 
     @objc func dropConditions() {
         ignoreConditions = true
-        // a fast search still in flight was sent with the conditions: drop it so the chip stays gone
-        pending?.cancel()
-        pendingFine?.cancel()
-        task?.cancel()
+        startRound()  // a search still in flight was sent with the conditions
         showConditions(nil)
         run(field.stringValue, fine: true)
         panel.makeFirstResponder(field)
@@ -814,6 +835,7 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
     func run(_ q: String, fine: Bool) {
         if fine { fineTask?.cancel() } else { task?.cancel() }
         if q.trimmingCharacters(in: .whitespaces).isEmpty {
+            showConditions(nil)
             heads = []
             rebuild()
             table.reloadData()
@@ -832,18 +854,30 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
         c.queryItems = [URLQueryItem(name: "q", value: q), URLQueryItem(name: "n", value: "30"),
                         URLQueryItem(name: "rerank", value: fine ? "1" : "0"),
                         URLQueryItem(name: "cond", value: ignoreConditions ? "0" : "1")]
-        let k = kind
+        let k = kind, thisRound = searchRound
         if let k { c.queryItems?.append(URLQueryItem(name: "kind", value: k)) }
+        c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")  // "C++": a bare + means a space
         let t = URLSession.shared.dataTask(with: c.url!) { [weak self] data, _, err in
             DispatchQueue.main.async {
-                guard let self, self.field.stringValue == q, self.kind == k else { return }
-                if let data, let r = try? JSONDecoder().decode(SearchResponse.self, from: data) {
-                    if !fine && self.lastFineQuery == q { return }  // reranked results already shown
-                    if fine { self.lastFineQuery = q }
-                    self.showConditions(r.conditions)
-                    let keep = self.selected?.path
+                guard let self, self.searchRound == thisRound, (err as? URLError)?.code != .cancelled else { return }
+                let r = data.flatMap { try? JSONDecoder().decode(SearchResponse.self, from: $0) }
+                let failed = r == nil || r?.error != nil
+                if !fine && self.lastFineQuery == q { return }  // reranked results already shown
+                if fine && failed && self.fresh { return }  // keep the fast results if the reranked request fails
+                let keep = self.fresh && self.table.selectedRow > 0 ? self.selected?.path : nil
+                defer {
+                    if !self.hits.isEmpty {
+                        let action = self.waiting
+                        self.fresh = true
+                        self.waiting = nil
+                        action?()
+                    }
+                }
+                if let r {
+                    if fine && !failed { self.lastFineQuery = q }
+                    self.showConditions(r.conditions?.matched == 0 ? nil : r.conditions)
                     if fine && !self.hits.isEmpty && !r.results.isEmpty {
-                        self.applyAnimated(r.results, keep: self.table.selectedRow > 0 ? keep : nil)
+                        self.applyAnimated(r.results, keep: keep)
                         self.footer.stringValue = L("{n} results", ["n": r.results.count]) + ((r.reranked ?? false) ? " · " + L("precise order") : "")
                         self.footer.toolTip = "\(r.ms) ms"
                         return
@@ -857,15 +891,6 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
                         : L("{n} results", ["n": r.results.count]) + mark
                     if let e = r.error { self.footer.stringValue = L("Search failed: {error}", ["error": e]) }
                     self.footer.toolTip = "\(r.ms) ms"
-                    if fine, let keep, self.table.selectedRow > 0,
-                       let i = self.hits.firstIndex(where: { $0.path == keep }) {
-                        self.table.reloadData()
-                        self.table.selectRowIndexes([i], byExtendingSelection: false)
-                        self.setExpanded(true)
-                        return
-                    }
-                } else if (err as? URLError)?.code == .cancelled || (fine && !self.hits.isEmpty) {
-                    return  // keep the fast results if the reranked request fails
                 } else {
                     self.heads = []
                     self.rebuild()
@@ -902,7 +927,10 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
             return true
         case #selector(NSResponder.insertTab(_:)): toggleGroup(); return true
         case #selector(NSResponder.insertNewline(_:)):
-            if NSApp.currentEvent?.modifierFlags.contains(.command) == true { revealSelected() } else { openSelected() }
+            let reveal = NSApp.currentEvent?.modifierFlags.contains(.command) == true
+            whenFresh { [weak self] in
+                if reveal { self?.revealSelected() } else { self?.openSelected() }
+            }
             return true
         default: return false
         }
@@ -1149,21 +1177,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !FileManager.default.isExecutableFile(atPath: repo + "/.venv/bin/python") {
             return L("The SemSearch program files are missing ({path}). Run semsearch-install (Homebrew) or ./install.sh again.", ["path": repo])
         }
-        let dl = NSHomeDirectory() + "/.semsearch/model-download.json"
-        if let d = FileManager.default.contents(atPath: dl),
-           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-            if let err = j["error"] as? String {
-                return L("The language model could not be downloaded ({error}). SemSearch tries again and continues where it stopped.", ["error": err])
-            }
-            if let done = j["done"] as? Double, let total = j["total"] as? Double, total > 0 {
-                return L("Downloading the language model (first start only): {pct}% of {mb} MB", ["pct": Int(100 * done / total), "mb": Int(total / 1_000_000)])
-            }
-            return L("Downloading the language model (first start only)…")
-        }
+        if let text = downloading() { return text }
         if failures >= 3 {
             return L("The search service keeps stopping. Details: ~/.semsearch/server.log")
         }
         return nil
+    }
+
+    /// Progress of the model download, or why it failed (nil: not downloading)
+    func downloading() -> String? {
+        let dl = NSHomeDirectory() + "/.semsearch/model-download.json"
+        guard let d = FileManager.default.contents(atPath: dl),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
+        if let err = j["error"] as? String {
+            return L("The language model could not be downloaded ({error}). SemSearch tries again and continues where it stopped.", ["error": err])
+        }
+        if let done = j["done"] as? Double, let total = j["total"] as? Double, total > 0 {
+            return L("Downloading the language model (first start only): {pct}% of {mb} MB", ["pct": Int(100 * done / total), "mb": Int(total / 1_000_000)])
+        }
+        return L("Downloading the language model (first start only)…")
     }
 
     func spawnServer() {
@@ -1357,6 +1389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        if hotkeyOK, let text = downloading() { statusLine.title = text; return }  // the service answers only after it
         URLSession.shared.dataTask(with: URL(string: serverURL + "/status")!) { [weak self] data, _, _ in
             var text = L("Search service not responding")
             if let self, !self.hotkeyOK {

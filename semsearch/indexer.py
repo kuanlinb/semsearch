@@ -4,6 +4,7 @@ Incremental: only files whose size or mtime changed are processed, so reruns tak
 Usage: python -m semsearch.indexer [--quick] [--full] [--limit N]
 """
 import argparse
+import functools
 import json
 import os
 import re
@@ -175,6 +176,24 @@ def _under_any(dirs):
     return check
 
 
+def _reached(roots):
+    """A fast check whether a scan of these folders gets to a path. It does not get into a folder that
+    skip_dir() leaves out, such as ~/Library, where the cloud drives are: they are roots of their own."""
+    roots = {config.nfc(r).rstrip("/") or "/" for r in roots}
+
+    @functools.cache
+    def inside(folder):
+        if folder in roots:
+            return True
+        parent, name = os.path.split(folder)
+        return parent != folder and not skip_dir(name) and inside(parent)
+
+    def check(path):
+        path = config.nfc(path)
+        return path in roots or inside(os.path.dirname(path))
+    return check
+
+
 def _in_scope(cfg):
     """Whether a scan would find this path: under a folder to index, not excluded, and not through a
     symlink below that folder. What is in the index may have been added under other settings, or
@@ -202,7 +221,7 @@ def change_target(path, roots):
     """The folder to rescan when the file watcher reports `path`, or None when the index never
     looks there (outside the roots, hidden, packages, build output, excluded). A change inside
     an app or other bundle counts as the bundle changing."""
-    root = next((r for r in roots if _under(path, [r])), None)
+    root = max((r for r in roots if _under(path, [r])), key=len, default=None)
     if root is None or config.nfc(path) == config.nfc(root) or _excluded(path):
         return None
     # Counted in folders, not characters: the watcher may spell the root decomposed (NFD)
@@ -229,6 +248,8 @@ def _dedupe_roots(roots):
             if parent in kept:
                 inside = True
                 break
+            if skip_dir(os.path.basename(parent)):
+                break  # a scan of a folder above never gets here ("~" and a drive under ~/Library)
             parent = os.path.dirname(parent)
         if not inside and "/" not in kept:
             kept.add(r)
@@ -549,7 +570,7 @@ def _purge_out_of_scope(db, cfg, failed):
     folder is a root only while it exists) is not dropped and rebuilt."""
     roots = cfg["roots"]
     now = time.time()
-    in_roots, in_failed = _under_any(roots), _under_any(failed)
+    in_roots, in_failed = _reached(roots), _under_any(failed)
     rows = db.execute("SELECT id, path, missing_since FROM files").fetchall()
     out = [(fid, since) for fid, path, since in rows if not in_roots(path) and not in_failed(path)]
     if len(out) >= MASS_REMOVAL_MIN and len(out) > MASS_REMOVAL * len(rows):
@@ -761,8 +782,10 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         return EXIT_CONFIG
     if full or (old_model and (old_model[0] != cfg["model"] or built_with != backend)):
         log("clearing the old index")
-        db.executescript("DELETE FROM files; DELETE FROM chunks; DELETE FROM chunks_fts; DELETE FROM image_vecs; "
-                       "DELETE FROM gemma_vecs;")
+        # All of it or nothing, and without a full scan so far: the next one covers every folder
+        db.executescript("BEGIN; DELETE FROM files; DELETE FROM chunks; DELETE FROM chunks_fts; DELETE FROM image_vecs; "
+                         "DELETE FROM gemma_vecs; DELETE FROM meta WHERE k='last_full'; COMMIT;")
+        paths = None
     db.execute("INSERT OR REPLACE INTO meta VALUES('model', ?)", (cfg["model"],))
     db.execute("INSERT OR REPLACE INTO meta VALUES('backend', ?)", (backend,))
     # Unique and increasing even when two runs start within the same second
@@ -806,8 +829,10 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         dataless = int(bool(getattr(st, "st_flags", 0) & config.SF_DATALESS))
         k = known.get(path)
         size = 0 if is_dir else st.st_size
-        if k and k[1] == size and abs(k[2] - st.st_mtime) < 1 and k[3] == dataless and not is_dir:
+        if k and k[1] == size and abs(k[2] - st.st_mtime) < 1 and k[3] <= dataless and not is_dir:
             unchanged.append(k[0])
+            if k[3] < dataless:  # moved back to the cloud: the text that was read is still right
+                db.execute("UPDATE files SET dataless=1 WHERE id=?", (k[0],))
         elif k and is_dir and abs(k[2] - st.st_mtime) < 1:
             unchanged.append(k[0])
         else:
@@ -938,8 +963,8 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
 
     # Apps: index a one-line "what it is for" description as the app's text, so a query like
     # "note-taking app" or "take a screenshot" finds it. Covers apps indexed before this existed.
-    rows = db.execute("SELECT id, path, name FROM files WHERE ext='.app' AND id NOT IN "
-                      "(SELECT file_id FROM chunks WHERE kind=1)").fetchall()
+    rows = db.execute("SELECT id, path, name FROM files WHERE ext='.app' AND NOT EXISTS "
+                      "(SELECT 1 FROM chunks WHERE file_id=files.id AND kind=1)").fetchall()
     described = 0
     for fid, path, name in rows:
         if not readable(path):
@@ -1078,7 +1103,7 @@ def run(full=False, limit=None, workers=4, quick=False, paths=None):
         # Entries found again are no longer counted as missing
         db.execute("UPDATE files SET missing_since=NULL WHERE seen=? AND missing_since IS NOT NULL", (scan_id,))
         db.execute("DELETE FROM meta WHERE k='mass_removal'")  # left by 0.1.6 pre-releases
-        in_ok, in_failed, scanned = _under_any(ok_roots), _under_any(failed), set(roots)
+        in_ok, in_failed, scanned = _reached(ok_roots), _under_any(failed), set(roots)
         under = [(fid, seen) for fid, path, seen in db.execute("SELECT id, path, seen FROM files")
                  if in_ok(path) and not in_failed(path)
                  and path not in scanned]  # a scanned folder is not listed by its own scan

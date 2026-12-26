@@ -29,11 +29,11 @@ def _hit(path, is_dir=False, match="name", ext=None):
 
 def test_group_by_folder_folds_later_files_into_the_first():
     res = _group_by_folder([
-        _hit("/a/x.pdf"), _hit("/b/y.pdf"), _hit("/a/z.pdf"), _hit("/a/sub", is_dir=True),
+        _hit("/a/x.pdf"), _hit("/b/y.pdf"), _hit("/a/top3.pdf"), _hit("/a/z.pdf"), _hit("/a/sub", is_dir=True),
         _hit("/Applications/Foo.app", ext=".app"), _hit("/Applications/Bar.app", ext=".app"),
         _hit("/a/w.md"),
     ])
-    assert [r["path"] for r in res] == ["/a/x.pdf", "/b/y.pdf", "/a/sub",
+    assert [r["path"] for r in res] == ["/a/x.pdf", "/b/y.pdf", "/a/top3.pdf", "/a/sub",
                                         "/Applications/Foo.app", "/Applications/Bar.app"]
     assert [g["path"] for g in res[0]["group"]] == ["/a/z.pdf", "/a/w.md"]
     assert res[1]["group"] == [] and res[2]["group"] == []
@@ -42,19 +42,20 @@ def test_group_by_folder_folds_later_files_into_the_first():
 
 def test_group_size_is_capped():
     res = _group_by_folder([_hit(f"/a/{i}.txt") for i in range(50)], max_group=30)
-    assert len(res) == 1 and len(res[0]["group"]) == 30
+    assert len(res) == 3 and len(res[0]["group"]) == 30
 
 
 def test_search_groups_same_folder(index_env):
-    (index_env / "home" / "kitchen_renovation_budget.md").write_text(
-        "Kitchen renovation budget: cabinets, countertops and labor. " * 3)
+    for name in ("budget", "colors", "permits"):
+        (index_env / "home" / f"kitchen_renovation_{name}.md").write_text(
+            f"Kitchen renovation {name}: cabinets, countertops and labor. " * 3)
     indexer.run(workers=1)
     s = Searcher()
     flat = [r["name"] for r in s.search("kitchen renovation", n=10, group=False)["results"]]
     assert {"kitchen_renovation_plan.md", "kitchen_renovation_budget.md"} <= set(flat)
     grouped = s.search("kitchen renovation", n=10)["results"]
     heads = [r for r in grouped if r["name"].startswith("kitchen_renovation")]
-    assert len(heads) == 1
+    assert len(heads) == 3
     assert heads[0]["group"][0]["name"].startswith("kitchen_renovation")
 
 

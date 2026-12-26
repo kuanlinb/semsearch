@@ -51,7 +51,11 @@ else
   again="./uninstall.sh --all"; code="cd .. && rm -rf \"$REPO\""
 fi
 if [[ -n "$ALL" ]]; then
-  rm -rf "${SEMSEARCH_DATA:-$HOME/.semsearch}"
+  if [[ -n "${SEMSEARCH_DATA:-}" ]]; then
+    echo "Left $SEMSEARCH_DATA alone (SEMSEARCH_DATA): delete it yourself."  # it may hold other files too
+  else
+    rm -rf "$HOME/.semsearch"
+  fi
   if [[ -z "$SKIP_AGENT" ]]; then  # the signing certificate made by install.sh
     security delete-keychain "$HOME/Library/Keychains/semsearch-signing.keychain-db" 2>/dev/null || true
     rm -f "$HOME/Library/Application Support/SemSearch/signing-keychain.pw"
@@ -62,7 +66,7 @@ if [[ -n "$ALL" ]]; then
     venv="$(readlink .venv)"
     [[ "$venv" == */var/semsearch/venv ]] && rm -rf -- "$venv"
   fi
-  echo "Removed SemSearch, its index and the model."
+  [[ -n "${SEMSEARCH_DATA:-}" ]] || echo "Removed SemSearch, its index and the model."
   # The PyTorch backend's model sits in the Hugging Face cache, which other programs share:
   # left alone, never deleted for them
   hf="${HF_HOME:-$HOME/.cache/huggingface}/hub"

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.9 (2026-12-26)
 
 After the update, documents that older versions may have read wrongly are read again once: text
 files, Word, PowerPoint and Excel files, documents of any kind that had no text, and documents that
@@ -34,13 +34,52 @@ had been given up on. Only the ones whose text changed are embedded again.
   Japanese kana with dakuten, Korean). The text of such folders was indexed although `config.json`
   named them; the next full scan removes it. If that is most of the index, a second full scan at
   least an hour later does, as for other removals. Meanwhile excluded files do not come up in searches
-  or crowd out others there, and neither a search nor an index run reads the contents of files in either
-  kind of folder.
+  or crowd out others there, and neither a search nor an index run started after the change reads the
+  contents of files in either kind of folder.
 - **Changed folders are not forgotten** when the index run they started is stopped: each is tried
   again after 10 minutes, up to three times, and then left to the next full scan.
 - **A failed search says so** in the panel, the browser and `ss`, instead of "Nothing found" or "Cannot
   reach the search service". The browser page also shows the time and source words it filtered
   by, with a link to search without them.
+- **Changing the model or `embed_backend` rebuilds the whole index in the next run.** Until the next full scan, up
+  to 6 hours later, only Desktop and Downloads came back. Going back from a PyTorch-only model to the default
+  one kept the service from starting. A rebuild that is stopped halfway no longer mixes old and new text.
+- **After `brew upgrade` the index is updated again.** The running service kept using the program folder of the
+  old version, which Homebrew deletes, so new files were not found until the next login; it now restarts. This
+  works from the next upgrade on: after this one, run `semsearch-install`, or quit the app and open it.
+- **A folder you allow later is indexed within minutes**, not at the next full scan.
+- **`~` in `extra_roots` no longer drops the cloud drives** from the index.
+- **Return in the panel opens a result of what you typed.** Pressed before the results were there, it opened
+  a file of the search before.
+- The first start shows the progress of the model download in the panel and the menu.
+- 「上上週」, 「上上個月」, 「大前天」, 「一昨年」 and 「재작년」 were read as last week, last month and so on; they are now
+  searched as typed. 「一昨日」 is the day before yesterday.
+- **Typing no longer waits for PDFs.** Every search read all pages of every PDF in the list to show the page
+  number, which took seconds with many long PDFs. The page now comes with the search after you stop typing, and
+  not for the files under Tab.
+- **A file that iCloud or OneDrive moves back to the cloud is still found by its text.** The index dropped it.
+- An index run no longer reads the whole index from disk when little changed.
+- **A number is found next to other words.** 「確認號碼 58210377」 or "bill 1,718" missed a file in another language
+  that has the number. "18600" also finds "18,600".
+- **A question mark or quotes around a word no longer switch off the exact match.** "What is 58210377?" looked for
+  "58210377?".
+- **Words of two Chinese, Japanese or Korean characters are looked up in the text too**, such as a given name. Of a
+  very common one, not every place is found.
+- **A query with the word "app" lists documents too**, among the apps. "Mobile banking app login" and 「应用数学」
+  showed apps only.
+- **The first three results always have a row of their own.** Files from the same folder were folded under Tab from
+  the second result on.
+- The full file name, with its extension, puts that file first. A word in the path of your home folder, such as
+  your user name, no longer matches every file.
+- Files with the same name and size but different text in the index are all listed, not counted as copies.
+- A search for a number shows the passage and the PDF page that have it.
+- "C++" and other searches with a plus sign work in the panel. Its "Only: …" label is gone when no file
+  met the condition and the search ran without it.
+- With a custom port, a typo in `config.json` no longer makes the service refuse the app.
+- The Images filter shows `.tif` files, and Documents `.tex`, `.rst`, `.org` and `.markdown` files.
+- 「去年的 PDF」 finds the PDFs also when more than 500 other files are newer.
+- A search does not open PDFs that have moved to the cloud since the last scan.
+- `uninstall.sh --all` leaves a folder set with `SEMSEARCH_DATA` alone: it may hold other files.
 - "recent" limits a search to the last 30 days only before a word for files ("recent files", "recent
   Word documents", "recent reports") or at the end of the search, not in "recent advances in
   retrieval" or "recent papers on attention". A named period goes first: "recent reports from the past 7

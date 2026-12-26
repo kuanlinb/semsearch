@@ -55,4 +55,4 @@ Leave `remote_reranker_ssh` empty if you manage the connection yourself (your ow
 VPN); `remote_reranker` can then be any URL that reaches the server, keeping in mind that the
 server only answers requests addressed to `127.0.0.1` or `localhost`.
 
-The search panel shows "reranked" in its footer when the reranked order arrived.
+The search panel shows "precise order" in its footer when the reranked order arrived.
