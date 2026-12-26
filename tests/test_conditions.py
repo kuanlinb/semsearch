@@ -25,12 +25,14 @@ def test_time_words_become_date_ranges():
     assert conditions.parse("去年的報稅", NOW)[1]["after"] == day("2025-01-01")
     assert conditions.parse("先月の請求書", NOW)[0] == "請求書"
     assert conditions.parse("지난달 영수증", NOW)[0] == "영수증"
+    assert conditions.parse("一昨日の請求書", NOW)[1]["time"] == "一昨日"  # not 昨日, yesterday
     assert conditions.parse("昨天下載的", NOW)[0] == ""
 
 
 def test_look_alike_words_are_not_conditions():
     for q in ["rent at my old Xinyi flat", "舊房子的押金退了沒", "LINE Pay 帳單", "2025 報稅整理",
-              "line 3 of the poem", "email from the landlord", "online banking statement", "who owns the SSO migration"]:
+              "line 3 of the poem", "email from the landlord", "online banking statement", "who owns the SSO migration",
+              "上上週的報告", "上上個月的電費單", "大前天的照片", "一昨年の確定申告", "재작년 영수증"]:
         assert conditions.parse(q, NOW)[1] is None, q
 
 

@@ -8,6 +8,9 @@
   450 characters, roughly the first 10,000 characters. Of an Excel file, only the first 300 rows
   of each sheet are read, within the same limit. Whatever comes later is not found; the file's name still is.
   (A PDF that was read by OCR as well, because it could not be opened for a while, can have 30 more.)
+- Single characters, and words of two Latin letters, are matched exactly in names only; in the text they
+  are found by meaning. So are words of two Chinese, Japanese or Korean characters in some places: the very
+  common ones, and one that ends a passage.
 - **Older text files (not UTF-8) are read as Big5, else as GB18030**; the only other encoding recognized
   is Shift-JIS, from a few sentences of hiragana on. Older Korean files, some Simplified Chinese ones
   (mostly short ones, whose bytes are valid Big5 too) and files in other encodings come out garbled and

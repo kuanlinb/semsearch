@@ -209,10 +209,10 @@ _FILE_NOUN = (r"(?:files?|folders?|documents?|docs?|pdfs?|notes?|notebooks?|slid
 # Longest phrases first, so "上個月" is not read as "月"; "recent" after all the ones that name a period
 TIME_WORDS = [
     # Traditional / Simplified Chinese
-    (r"前天", "daybefore"), (r"昨天|昨日|昨晚", "yesterday"), (r"今天|今日|今早|今晚", "today"),
+    (r"(?<!大)前天|一昨日|おととい", "daybefore"), (r"昨天|昨日|昨晚", "yesterday"), (r"今天|今日|今早|今晚", "today"),
     (r"這(?:個)?(?:禮拜|星期|週|周)|本(?:週|周)|这(?:个)?(?:礼拜|星期|周)", "thisweek"),
-    (r"上(?:個|个)?(?:禮拜|礼拜|星期|週|周)", "lastweek"),
-    (r"這(?:個)?月|本月|这(?:个)?月", "thismonth"), (r"上(?:個|个)?月", "lastmonth"),
+    (r"(?<!上)上(?:個|个)?(?:禮拜|礼拜|星期|週|周)", "lastweek"),
+    (r"這(?:個)?月|本月|这(?:个)?月", "thismonth"), (r"(?<!上)上(?:個|个)?月", "lastmonth"),
     (r"今年", "thisyear"), (r"去年", "lastyear"),
     # Not "最新" / "latest": "最新的履歷" is the newest version, however old, not the last 30 days
     (r"最近|近期", "recent"),
@@ -234,11 +234,11 @@ TIME_WORDS = [
     (r"\b(\d+) months ago\b", "monthsago"), (r"\ba week ago\b", "weekago1"),
     (r"\ba month ago\b", "monthago1"),
     # Japanese, Korean
-    (r"一昨日|おととい", "daybefore"), (r"きのう", "yesterday"), (r"今週", "thisweek"), (r"先週", "lastweek"),
-    (r"今月", "thismonth"), (r"先月", "lastmonth"), (r"昨年", "lastyear"),
+    (r"きのう", "yesterday"), (r"今週", "thisweek"), (r"先週", "lastweek"),
+    (r"今月", "thismonth"), (r"先月", "lastmonth"), (r"(?<!一)昨年", "lastyear"),
     (r"그저께|그제", "daybefore"), (r"어제", "yesterday"), (r"오늘", "today"), (r"이번\s*주", "thisweek"),
     (r"지난\s*주", "lastweek"), (r"이번\s*달", "thismonth"), (r"지난\s*달", "lastmonth"),
-    (r"올해", "thisyear"), (r"작년", "lastyear"), (r"최근", "recent"),
+    (r"올해", "thisyear"), (r"(?<!재)작년", "lastyear"), (r"최근", "recent"),
 ]
 _TIME_RES = [(re.compile(p, re.I), k) for p, k in sorted(TIME_WORDS, key=lambda x: (x[1] == "recent", -len(x[0])))]
 

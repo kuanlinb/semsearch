@@ -79,7 +79,8 @@ STOPWORDS = {"a", "an", "the", "my", "our", "your", "his", "her", "their", "is",
 
 
 def _terms(q: str):
-    terms = [t for t in re.split(r"\s+", q.strip()) if t]
+    # "58210377?" and "「豆瓣醬」" have to match the text without the punctuation
+    terms = [t for t in (w.strip("?!,;:\"'“”‘’？！，。、；：「」『』（）《》〈〉【】…").rstrip(".") for w in q.split()) if t]
     if len(terms) > 1:
         kept = [t for t in terms if t.lower() not in STOPWORDS]
         return kept or terms
@@ -93,10 +94,10 @@ _VIDEO = {".mp4", ".mov", ".mkv", ".avi"}
 _AUDIO = {".m4a", ".mp3", ".wav", ".aac"}
 # Type filter on the panel (⌘1–⌘6): only these extensions; "folder" lists folders only
 KINDS = {
-    "doc": {".docx", ".doc", ".pages", ".txt", ".md", ".rtf", ".odt"},
+    "doc": config.CONTENT_EXT - {".pdf", ".pptx", ".xlsx", ".ipynb", ".srt", ".vtt"} | {".pages"},
     "pdf": {".pdf"},
     "sheet": {".pptx", ".ppt", ".key", ".xlsx", ".xls", ".csv", ".numbers"},
-    "image": _IMAGE | {".tiff", ".bmp", ".svg"},
+    "image": config.IMAGE_EXT | {".svg"},
     "folder": None,
 }
 
@@ -120,7 +121,8 @@ TYPE_WORDS = [
     ("app", {".app"}), ("應用程式", {".app"}),
     # Simplified Chinese, Japanese, Korean
     ("幻灯片", _SLIDES), ("电子表格", _SHEET), ("图片", _IMAGE), ("截图", {".png", ".jpg"}), ("视频", _VIDEO),
-    ("录音", _AUDIO), ("压缩包", {".zip", ".rar", ".7z"}), ("文件夹", {"<dir>"}), ("应用", {".app"}),
+    ("录音", _AUDIO), ("压缩包", {".zip", ".rar", ".7z"}), ("文件夹", {"<dir>"}), ("应用程序", {".app"}),
+    ("应用", {".app"}),
     ("スライド", _SLIDES), ("スプレッドシート", _SHEET), ("画像", _IMAGE), ("写真", _IMAGE),
     ("スクリーンショット", {".png", ".jpg"}), ("動画", _VIDEO), ("録音", _AUDIO), ("フォルダ", {"<dir>"}),
     ("アプリ", {".app"}), ("슬라이드", _SLIDES), ("스프레드시트", _SHEET), ("이미지", _IMAGE), ("사진", _IMAGE),
@@ -185,6 +187,20 @@ def _code_like(term: str) -> bool:
     """A number or an ID: has digits, no CJK, and is long enough not to be a version like "Q3"."""
     digits = sum(c.isdigit() for c in term)
     return digits > 0 and term.isascii() and (digits >= 3 or len(term) >= 4)
+
+
+def _fts(term: str, db) -> str:
+    """The word as an FTS5 phrase. An amount also with and without commas ("18600", "18,600"), and a
+    word of two characters ("雅玲") as the indexed groups of three that start with it."""
+    if len(term) == 2:
+        term = term.lower()  # as the index has them
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.grams USING fts5vocab(main, chunks_fts, row)")
+        words = [g for g, in db.execute("SELECT term FROM temp.grams WHERE term >= ? AND term < ? LIMIT 100",
+                                        (term, term + "\U0010ffff"))] or [term]
+    else:
+        plain = re.sub(r"(?<=\d),(?=\d{3})", "", term)
+        words = dict.fromkeys([term, plain, re.sub(r"(?<![\d.])[1-9]\d{3,20}(?!\d)", lambda m: f"{int(m[0]):,}", plain)])
+    return "(" + " OR ".join('"' + w.replace('"', '""') + '"' for w in words) + ")"
 
 
 def is_lookup(q: str) -> bool:
@@ -292,7 +308,11 @@ class Searcher:
             # The index was rebuilt with another model; queries must use the same one
             with self.gpu:
                 embed.reset()
-                embed.get_model(model[0])
+                try:
+                    embed.get_model(model[0])
+                except ValueError:  # it does not run on this backend: names and words only, until the rebuild
+                    embed.get_model(self.cfg["model"])
+                    vecs = None
         if vecs is not None and len(vecs):
             if self.torch:
                 import torch
@@ -516,22 +536,32 @@ class Searcher:
         for fid, in_name, mtime in self.names.match(terms):
             full = in_name == len(terms)
             hits[fid] = ((10.0 if full else 1.0 + in_name) + mtime / 1e10, None, full)
-        # Contents: the trigram index needs at least 3 characters
+        # Contents, best first: passages with all the words, then without the short ones (the index has groups
+        # of 3 characters, so a common short word is found in a part of its passages only). Neither: with the
+        # codes, "確認號碼 58210377" for a file in English, unless many files have them, as with a year
         long_terms = [t for t in terms if len(t) >= 3]
-        if long_terms:
-            match = " AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
-            hidden, args = "", [match, k]
+        tries = [[t for t in terms if len(t) >= 3 or len(t) == 2 and _CJK.search(t)],
+                 long_terms, [t for t in long_terms if _code_like(t)]]
+        if tries[0]:
+            hidden, args = "", [k]
             if self.names.hidden:
                 hidden = "AND c.file_id NOT IN (SELECT value FROM json_each(?)) "
-                args.insert(1, json.dumps(list(self.names.hidden)))
-            try:
-                rows = db.execute(
-                    "SELECT c.file_id, c.id, bm25(chunks_fts) FROM chunks_fts "
-                    "JOIN chunks c ON c.id = chunks_fts.rowid "
-                    "WHERE chunks_fts MATCH ? AND c.kind = 1 " + hidden +
-                    "ORDER BY bm25(chunks_fts) LIMIT ?", args).fetchall()
-            except sqlite3.Error:
-                rows = []
+                args.insert(0, json.dumps(list(self.names.hidden)))
+            rows = []
+            for i, words in enumerate(tries):
+                if not words or words in tries[:i] or i == 2 and rows:
+                    continue
+                try:
+                    found = db.execute(
+                        "SELECT c.file_id, c.id, bm25(chunks_fts) FROM chunks_fts "
+                        "JOIN chunks c ON c.id = chunks_fts.rowid "
+                        "WHERE chunks_fts MATCH ? AND c.kind = 1 " + hidden +
+                        "ORDER BY bm25(chunks_fts) LIMIT ?",
+                        [" AND ".join(_fts(t, db) for t in words), *args]).fetchall()
+                except sqlite3.Error:
+                    continue
+                if i < 2 or len({r[0] for r in found}) <= 5:
+                    rows += found
             for r, (fid, cid, bm) in enumerate(rows):
                 if fid not in hits:
                     hits[fid] = (0.5 - r / 1e4, cid, False)
@@ -666,6 +696,11 @@ class Searcher:
         kw_rank = {fid: r for r, (fid, _) in enumerate(kw_sorted)}
 
         vec_w, kw_w = (LOOKUP_VEC, LOOKUP_KW) if lookup else (1.0, 1.0)
+        # A code next to other words: the files that have it count as in a lookup, unless there are
+        # many, as with a year
+        coded = {f for f, (_, cid, _) in kw.items() if cid} if any(map(_code_like, _terms(kw_q))) else set()
+        if len(coded) > 5:
+            coded = set()
         fused = {}
         for bucket, w in ((name_score, W_NAME), (content_score, W_CONTENT)):
             for r, fid in enumerate(bucket):
@@ -676,9 +711,9 @@ class Searcher:
                 fused[fid] = fused.get(fid, 0) + vec_w * W_SIM * max(0.0, sc - top + 0.15)
         for fid, r in kw_rank.items():
             score, cid, full_name = kw[fid]
-            w = kw_w * (1.6 if full_name else 1.0)
+            w = (LOOKUP_KW if fid in coded else kw_w) * (1.6 if full_name else 1.0)
             fused[fid] = fused.get(fid, 0) + w / (RRF_K + r)
-            if fid not in best_chunk and cid:
+            if cid and (lookup or fid in coded or fid not in best_chunk):  # for a number, the passage that has it
                 best_chunk[fid] = cid
         wins = getattr(self, "gemma_photo_wins", set()) if gemma_list else set()
         for r, fid in enumerate(gemma_list):
@@ -691,7 +726,9 @@ class Searcher:
             allowed_set = set(allowed.tolist())
             fused = {f: v for f, v in fused.items() if f in allowed_set}
             if not fused:  # no words to search for: newest first
-                newest = sorted(allowed_set, key=lambda f: -self.names.mtime_of(f))
+                ok = {f for f, ext, d in self.names.types(allowed_set) if (kind not in KINDS or kind_ok(kind, ext, d))
+                      and (not want_types or ("<dir>" if d else ext) in want_types)}
+                newest = sorted(ok or allowed_set, key=lambda f: -self.names.mtime_of(f))
                 fused = {f: 1.0 / (RRF_K + r) for r, f in enumerate(newest[:500])}
         if not fused and want_types and not sem_q and ".app" not in want_types:
             # Only type words ("截圖", "pdf", "folder"): the newest files of that type, those whose
@@ -704,10 +741,11 @@ class Searcher:
             # Only "最新的" / "latest" and words like "檔案" / "files": the newest files, by date
             fused = {f: 1.0 / (RRF_K + r) for r, f in enumerate(self.names.newest_files(kind=kind))}
         if want_types and ".app" in want_types:
-            # Explicitly asked for an app: list apps only, re-ranking all of them by name
-            app_scores = self._app_vector(q)
-            fused = {f: fused.get(f, 0) + 1.0 / (RRF_K + r) for r, f in enumerate(app_scores)}
-        elif want_types:
+            # Apps have little text of their own, so all of them are also ranked by name and purpose
+            for r, f in enumerate(self._app_vector(q)):
+                if not cond or f in allowed_set:
+                    fused[f] = fused.get(f, 0) + 1.0 / (RRF_K + r)
+        if want_types:
             for fid, ext, is_dir in self.names.types(list(fused)):
                 key = "<dir>" if is_dir else ext
                 fused[fid] *= 1.6 if key in want_types else 0.6
@@ -739,6 +777,10 @@ class Searcher:
 
         results, seen = (match_places(q) if kind in (None, "folder") else []), {}
         limit = n * 4 if group else n  # more candidates before folding folders together
+
+        def text_of(fid):
+            return db.execute("SELECT text FROM chunks WHERE file_id=? AND kind=1 ORDER BY id", (fid,)).fetchall()
+
         for fid in order:
             if len(results) >= limit:
                 break
@@ -749,9 +791,10 @@ class Searcher:
             path, name, ext, size, mtime, is_dir, dataless, note = row
             if indexer._excluded(path, excluded) or not _exists(path):
                 continue
-            key = (name, size) if not is_dir else None
-            if key and key in seen:  # list copies of the same file once
-                seen[key]["copies"] += 1
+            same = seen.setdefault((name, size), []) if not is_dir else []
+            twin = next((r for other, r in same if text_of(other) == text_of(fid)), None)
+            if twin:  # list copies of the same file once
+                twin["copies"] += 1
                 continue
             snippet, where, chunk = "", "name", ""
             cid = best_chunk.get(fid)
@@ -773,8 +816,7 @@ class Searcher:
                 "exact": bool(fid in kw and kw[fid][2]),  # the query is the file name
                 "copies": 0,
             })
-            if key:
-                seen[key] = results[-1]
+            same.append((fid, results[-1]))
         db.close()
         if reranked:
             results = _tiers(results, len(rel))
@@ -815,10 +857,12 @@ class Searcher:
     def _explain(self, results, q, others=(), deep=True, top=3):
         """Why each result matched, for the panel: the sentence of its best passage that is
         closest in meaning to the query ("best", any language) and the query words it contains
-        ("hits"), with the snippet centred on that sentence, and a PDF's page number. others
-        (folded same-folder files) and results below the first `top` only get the words."""
+        ("hits"), with the snippet centred on that sentence, and a PDF's page number. Results
+        below the first `top` get no sentence; others (folded same-folder files), and all of them while
+        typing (not deep), get only the words: finding the page reads the PDF."""
         todo = [r for r in results if r.get("_chunk")][:top] if deep else []
-        sents = [_sentences(r["_chunk"], most=8) for r in todo]
+        exact = is_lookup(q)  # a number: the snippet and the page go by it, not by the closest sentence
+        sents = [[] if exact else _sentences(r["_chunk"], most=8) for r in todo]
         flat = [x for ss in sents for x in ss]
         if flat and q:
             try:
@@ -844,7 +888,7 @@ class Searcher:
             except Exception:
                 pass
         readable = indexer._readable(self.scope)
-        for r in [*results, *others]:
+        for i, r in enumerate([*results, *others]):
             chunk = r.pop("_chunk", "")
             if not chunk:
                 continue
@@ -852,8 +896,9 @@ class Searcher:
             if around:
                 r["snippet"] = _snippet(chunk, q, around=around)
             r["hits"] = _hit_words(r["snippet"], q)
-            if r["ext"] == ".pdf" and not r["cloud"] and readable(r["path"]):
-                r["page"] = _pdf_page(r["path"], r["mtime"], [around or r["snippet"], chunk])
+            if deep and i < len(results) and r["ext"] == ".pdf" and not r["cloud"] and readable(r["path"]) \
+                    and not indexer._is_cloud_only(r["path"]):
+                r["page"] = _pdf_page(r["path"], r["mtime"], [around or r["snippet"], chunk], q if exact else "")
 
     def status(self):
         db = self._db()
@@ -890,8 +935,12 @@ class _NameIndex:
         self.blob = "\n".join(names)
         self.starts = np.cumsum([0] + [len(n) + 1 for n in names[:-1]]) if names else np.zeros(0)
         parents = {}
+        home = config.nfc(str(config.HOME).lower())  # "/Users/amy" is in almost every path
         for i, r in enumerate(rows):
-            parents.setdefault(config.nfc(r[2].lower()), []).append(i)
+            parent = config.nfc(r[2].lower())
+            if (parent + "/").startswith(home + "/"):
+                parent = parent[len(home):]
+            parents.setdefault(parent, []).append(i)
         self.parent_keys = list(parents)
         self.parent_rows = [np.array(v) for v in parents.values()]
         self.parent_blob = "\n".join(k.replace("\n", " ") for k in self.parent_keys)
@@ -915,7 +964,7 @@ class _NameIndex:
         return float(self.mtime[i]) if i is not None else 0.0
 
     def exact_names(self, q):
-        """Files whose whole name, without the extension, is the query ("履歷" → 履歷.txt)."""
+        """Files whose name, with or without the extension, is the query ("履歷" → 履歷.txt)."""
         q = config.nfc(q.strip().lower())
         if not q or (len(q) == 1 and q.isascii()):
             return []
@@ -926,7 +975,8 @@ class _NameIndex:
                 end = self.blob.find("\n", start)
                 name = self.blob[start:] if end < 0 else self.blob[start:end]
                 stem = name.rsplit(".", 1)[0] if "." in name[1:] else name
-                stems.setdefault(stem, []).append(int(fid))
+                for key in {stem, name}:
+                    stems.setdefault(key, []).append(int(fid))
             self._stems = stems
         return self._stems.get(q, [])
 
@@ -1017,18 +1067,18 @@ def _tiers(results, judged=TIER_SPAN):
 
 
 def _group_by_folder(results, max_group=30):
-    """Keep only the best-ranked file of each folder; later files from the same folder go
-    into its "group" list. Folders, apps and places are never folded."""
+    """Keep the first three results and the best-ranked file of each folder; later files from the
+    same folder go into its "group" list. Folders, apps and places are never folded."""
     heads, by_parent = [], {}
-    for r in results:
+    for i, r in enumerate(results):
         r["group"] = []
         if r["is_dir"] or r["match"] == "place" or r["ext"] == ".app":
             heads.append(r)
             continue
         parent = os.path.dirname(r["path"])
         head = by_parent.get(parent)
-        if head is None:
-            by_parent[parent] = r
+        if head is None or i < 3:
+            by_parent.setdefault(parent, r)
             heads.append(r)
         elif len(head["group"]) < max_group:
             head["group"].append({k: v for k, v in r.items() if k != "group"})
@@ -1053,7 +1103,8 @@ def _snippet(text, q, width=140, around=""):
     pos = text.find(around.replace("\n", " ")) if around else -1
     start = pos
     if pos < 0:
-        pos = min((p for w in _hit_words(text, q) for p in [low.find(w.lower())] if p >= 0), default=-1)
+        words = _hit_words(text, q) or _terms(q)  # a number can also follow letters: "INV58210377"
+        pos = min((p for w in words for p in [low.find(w.lower())] if p >= 0), default=-1)
         start = max(0, pos - width // 3)
     if pos < 0:
         return text[:width] + ("…" if len(text) > width else "")
@@ -1118,13 +1169,14 @@ def _hit_words(text, q, most=6):
 _pages = {}
 
 
-def _pdf_page(path, mtime, probes):
-    """1-based page of a PDF that holds the given text (the snippet, else the chunk), or None."""
-    key = (path, mtime, probes[0][:80])
+def _pdf_page(path, mtime, probes, exact=""):
+    """1-based page of a PDF that holds the given text (exact, else the snippet, else the chunk), or None."""
+    key = (path, mtime, exact, probes[0][:80])
     if key in _pages:
         return _pages[key]
     squash = lambda s: re.sub(r"[\s…]+", "", s)
-    keys = []
+    words = [w.lower() for w in _terms(exact)]
+    keys = [squash(exact)] if exact else []
     for p in probes:
         p = squash(p)
         if len(p) >= 12:
@@ -1135,10 +1187,20 @@ def _pdf_page(path, mtime, probes):
         import pypdfium2 as pdfium
         doc = pdfium.PdfDocument(path)
         try:
-            texts = [squash(doc[i].get_textpage().get_text_range()) for i in range(min(len(doc), 300))]
+            texts, total = [], 0
+            for i in range(min(len(doc), 300)):
+                t = doc[i].get_textpage().get_text_range()
+                total += len(t)
+                texts.append(squash(t))
+                if all(w in t.lower() for w in words) if words else keys and keys[0] in texts[-1]:
+                    page = i + 1
+                    break
+                if total > config.MAX_CHARS_PER_FILE:  # nothing after this is in the index
+                    break
         finally:
             doc.close()
-        page = next((i + 1 for k in keys for i, t in enumerate(texts) if k in t), None)
+        if not page:
+            page = next((i + 1 for k in keys for i, t in enumerate(texts) if k in t), None)
     except Exception:
         pass
     if len(_pages) > 500:

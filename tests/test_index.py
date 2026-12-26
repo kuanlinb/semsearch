@@ -4,13 +4,14 @@ import signal
 import sqlite3
 import sys
 import urllib.error
+from types import SimpleNamespace
 from unicodedata import normalize
 
 import numpy as np
 import pytest
 from test_explain import _write_pdf
 
-from semsearch import config, indexer
+from semsearch import config, embed, indexer
 from semsearch.search import Searcher, _scores
 
 
@@ -80,6 +81,27 @@ def test_missing_root_keeps_its_entries(index_env, tmp_path):
 
 def test_nested_roots_are_deduplicated():
     assert sorted(indexer._dedupe_roots(["/a/b", "/a", "/a/", "/c"])) == ["/a", "/c"]
+    # A scan of ~ leaves ~/Library out, so a cloud drive in there stays a root of its own
+    roots = ["/me", "/me/Documents", "/me/Library/CloudStorage/Drive"]
+    assert sorted(indexer._dedupe_roots(roots)) == [roots[0], roots[2]]
+    assert indexer.change_target(roots[2] + "/new/a.txt", roots) == roots[2] + "/new"
+
+
+def test_a_scan_of_the_home_folder_keeps_the_cloud_drives_in_it(index_env):
+    drive = index_env / "Library" / "CloudStorage" / "Drive"
+    drive.mkdir(parents=True)
+    (drive / "lease.txt").write_text("Lease for the flat")
+    _write_config(extra_roots=[str(drive)])
+    indexer.run(workers=1)
+    (index_env / "finance" / "bank_statement_2026.txt").unlink()
+    indexer.run(workers=1, paths=[str(index_env)])  # a file directly in it changed
+    assert "lease.txt" in names() and "bank_statement_2026.txt" not in names()
+    # The drive is gone for a while, so it is not in the list of folders to index either
+    _write_config()
+    drive.rename(index_env.parent / "unmounted")
+    indexer.run(workers=1, paths=[str(index_env)])
+    indexer.run(workers=1)
+    assert "lease.txt" in names()
 
 
 def test_exclude_substrings_match_full_paths(index_env):
@@ -112,14 +134,41 @@ def _mark_stale():
     db.close()
 
 
-def test_switching_backend_in_config_rebuilds_the_index(index_env):
+def test_switching_backend_in_config_rebuilds_the_index(index_env, tmp_path):
     indexer.run(workers=1)
     _mark_stale()
     cfg = json.loads((config.DATA_DIR / "config.json").read_text())
-    cfg["embed_backend"] = "torch"
+    cfg.update(embed_backend="torch", hot_roots=cfg["roots"], roots=cfg["roots"] + [str(tmp_path / "more")])
+    (tmp_path / "more").mkdir()
+    (tmp_path / "more" / "lease.txt").write_text("Lease for the flat")
     (config.DATA_DIR / "config.json").write_text(json.dumps(cfg))
+    indexer.run(workers=1, quick=True)  # the service's first run; it rebuilds every folder, not only the hot ones
+    assert "stale" not in names() and {"kitchen_renovation_plan.md", "lease.txt"} <= names()
+
+
+def test_search_works_before_the_rebuild_for_another_model(index_env, monkeypatch):
+    """The model the index was built with does not run on the new backend: the service never started."""
     indexer.run(workers=1)
-    assert "stale" not in names() and "kitchen_renovation_plan.md" in names()
+    db = sqlite3.connect(config.DB_PATH)
+    db.execute("UPDATE meta SET v='e5' WHERE k='model'")
+    db.commit()
+    db.close()
+
+    def get_model(name):
+        if name == "e5":
+            raise ValueError("no ONNX export known for e5")
+        embed._name = name
+    monkeypatch.setattr(embed, "get_model", get_model)
+    assert Searcher().search("bank statement")["results"][0]["name"] == "bank_statement_2026.txt"
+
+
+def test_different_files_with_the_same_name_and_size_are_both_listed(index_env):
+    for client, amount in ("a", 100), ("b", 900), ("copy of b", 900):
+        (index_env / client).mkdir()
+        (index_env / client / "report.txt").write_text(f"The budget for the year is {amount} dollars")
+    indexer.run(workers=1)
+    found = [r["copies"] for r in Searcher().search("report", group=False)["results"] if r["name"] == "report.txt"]
+    assert sorted(found) == [0, 1]
 
 
 def test_a_one_off_backend_never_wipes_the_index(index_env, monkeypatch):
@@ -1315,10 +1364,84 @@ def test_an_app_comes_back_when_its_folder_is_no_longer_excluded(index_env):
     s = Searcher()
 
     def apps():
-        return {r["name"] for r in s.search("Beacon app", group=False)["results"]}
+        return {r["name"] for r in s.search("Beacon app", group=False)["results"] if r["ext"] == ".app"}
     assert apps() == {"Paper.app"}
     _write_config(exclude_substrings=[])
     assert apps() == {"Beacon.app", "Paper.app"}
+
+
+def test_a_file_moved_back_to_the_cloud_keeps_its_text(index_env, monkeypatch):
+    indexer.run(workers=1)
+    text = "SELECT count(*) FROM chunks WHERE kind=1"
+    db = indexer.connect()
+    before = db.execute(text).fetchone()[0]
+
+    def evicted(*a, walk=indexer.walk):
+        for path, st, is_dir, note in walk(*a):
+            yield path, SimpleNamespace(st_size=st.st_size, st_mtime=st.st_mtime, st_flags=config.SF_DATALESS), is_dir, note
+    monkeypatch.setattr(indexer, "walk", evicted)
+    indexer.run(workers=1)
+    assert db.execute(text).fetchone()[0] == before > 0
+    assert not db.execute("SELECT 1 FROM files WHERE is_dir=0 AND dataless=0").fetchone()
+    db.close()
+
+
+def test_typing_does_not_open_pdfs(index_env, monkeypatch):
+    from semsearch import search
+    for name in ("a", "b", "c", "d", "e"):
+        _write_pdf(index_env / "home" / f"zoo_{name}.pdf", ["The zebra at the zoo sleeps all day"])
+    indexer.run(workers=1)
+    opened = []
+    monkeypatch.setattr(search, "_pdf_page", lambda path, *a: opened.append(path))
+    s = Searcher()
+    s.search("zebra", rerank=False)
+    assert not opened
+    rows = s.search("zebra")["results"]
+    assert opened and set(opened) <= {r["path"] for r in rows}, "nor those folded under another file"
+
+
+def test_an_ordinary_app_word_does_not_hide_the_documents(index_env):
+    (index_env / "Paper.app").mkdir()
+    (index_env / "home" / "banking_app_login.md").write_text("Login screen of the banking app")
+    indexer.run(workers=1)
+    found = {r["name"] for r in Searcher().search("mobile banking app login", group=False)["results"]}
+    assert {"Paper.app", "banking_app_login.md"} <= found
+
+
+@pytest.mark.parametrize("query", ["58210377", "58210377?", "確認號碼 58210377", "booking 18600", "NT$18,600", "雅玲",
+                                   "「雅玲」", "（雅玲）", "雅玲 58210377", "T恤"])
+def test_words_and_codes_are_found_in_the_text(index_env, query):
+    (index_env / "home" / "hotel.md").write_text("Booking no. 58210377, NT$18,600, for 雅玲 and family, T恤 included.")
+    indexer.run(workers=1)
+    s = Searcher()
+    db = s._db()
+    found = [db.execute("SELECT name FROM files WHERE id=?", (f,)).fetchone()[0] for f in s._keyword(db, query)]
+    db.close()
+    assert found == ["hotel.md"]
+
+
+def test_other_words_do_not_hide_or_add_files(index_env):
+    for i in range(6):
+        (index_env / "home" / f"plan_{i}.md").write_text(f"Plan {i} for the garden in 2026")
+    (index_env / "home" / "a.md").write_text("今年的預算表是公司的機密文件")
+    (index_env / "home" / "b.md").write_text("這份預算表請寄回給我的公司")  # nothing after the word: not in the index
+    indexer.run(workers=1)
+    s = Searcher()
+    db = s._db()
+    assert len(s._keyword(db, "公司 預算表")) == 2
+    assert len(s._keyword(db, "2026 travel insurance")) == 1, "a year is no code; the one has it in its name"
+    assert not s._keyword(db, "9" * 5000)
+    db.close()
+
+
+def test_a_whole_file_name_or_folder_name_is_found_but_not_the_home_path(index_env, monkeypatch):
+    monkeypatch.setattr(config, "HOME", index_env)
+    (index_env / "home" / "report").write_text("x")
+    (index_env / "home" / "report.txt").write_text("x")
+    indexer.run(workers=1)
+    s = Searcher()
+    assert len(s.names.exact_names("report.txt")) == 1 and len(s.names.exact_names("report")) == 2
+    assert s.names.match(["finance"]) and not s.names.match([index_env.name.lower()])
 
 
 def test_the_reranker_reads_only_the_files_own_text(index_env, monkeypatch):

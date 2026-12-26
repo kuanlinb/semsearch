@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
         """Only answer requests addressed to this loopback port (blocks DNS-rebinding pages) and
         not sent by another web site: a page elsewhere could otherwise make the browser fire
         searches here (slowing the Mac, and timing them could hint at which files exist)."""
-        port = config.load()["port"]
+        port = self.server.server_port
         ours = (f"127.0.0.1:{port}", f"localhost:{port}")
         if self.headers.get("Host", "") not in ours:
             return False
@@ -214,6 +214,11 @@ def _check_access():
         _probes[root] = t
         t.start()
         t.join(5)
+        if result[0] == "ok" and _access.get(root, "ok") != "ok":  # just allowed: index it now, not in 6 hours
+            with _changed_lock:
+                _changed_dirs.add(root)
+                _changed[0] = time.time()
+                _first_change[0] = _first_change[0] or _changed[0]
         _access[root] = result[0]
 
 
@@ -280,6 +285,8 @@ def _watch():
     failures = {}  # folder -> runs with it that did not finish
     while True:
         time.sleep(10)
+        if not ROOT.exists():  # `brew upgrade` deleted this version: the app starts the new one
+            _stop()
         try:
             if time.time() >= next_access:
                 threading.Thread(target=_check_access, daemon=True).start()
@@ -347,12 +354,12 @@ def main():
     # Serve requests only after the model is loaded: loading imports a lot, and a request
     # thread importing at the same time can deadlock on the import lock. Connections made
     # meanwhile wait in the listen queue.
-    if not config.DB_PATH.exists():
-        from . import indexer
-        indexer.connect().close()
+    from . import embed, indexer
+    indexer.connect().close()  # creates the index, or what an interrupted first start left out
     s = Searcher()
     s.search("warm up")
     searcher = s
+    embed._report()  # a download given up for another model would show as running forever
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     # The watcher walks the watched trees when it starts; keep that off the main thread
     threading.Thread(target=_start_fs_watch, daemon=True).start()

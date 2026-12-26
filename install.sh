@@ -23,8 +23,9 @@ if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" == "1" ]]; then
 else
   INTEL=1  # works, but without PyTorch (no Intel builds since 2.2) and indexing is slow
 fi
-# onnxruntime ships for macOS 13 and later (the last Intel build too); PyTorch for 14 and later
-(( ${$(sw_vers -productVersion)%%.*} >= 13 )) || die "SemSearch needs macOS 13 (Ventura) or later; this Mac has $(sw_vers -productVersion)."
+# onnxruntime and PyTorch ship for macOS 14 and later; the last Intel onnxruntime for 13 too
+MACOS=14; [[ -n "$INTEL" ]] && MACOS=13
+(( ${$(sw_vers -productVersion)%%.*} >= MACOS )) || die "SemSearch needs macOS $MACOS or later on this Mac, which has $(sw_vers -productVersion)."
 # Without the Command Line Tools, /usr/bin/swiftc is only a stub that offers to install them
 have_swiftc() { xcode-select -p >/dev/null 2>&1 && xcrun --find swiftc >/dev/null 2>&1; }
 if [[ -f prebuilt/VERSION && "$(cat prebuilt/VERSION)" == "$VERSION" ]]; then

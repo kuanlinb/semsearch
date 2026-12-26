@@ -55,7 +55,10 @@ def test_pdf_page_finds_a_later_page(tmp_path):
     pdf = tmp_path / "policy.pdf"
     _write_pdf(pdf, ["Cover page of the motor policy schedule",
                      "Section 2 lists the drivers named on this policy",
-                     "The excess for each claim is NT$ 5,000 under this policy"])
+                     "The excess for each claim is NT$ 5,000 under this policy",
+                     "Phone 5821 0377", "Booking no. 58210377"])
     assert search._pdf_page(str(pdf), 1, ["…The excess for each claim is NT$ 5,000 under…"]) == 3
     assert search._pdf_page(str(pdf), 1, ["drivers named on this policy"]) == 2
     assert search._pdf_page(str(pdf), 1, ["nothing like this appears anywhere"]) is None
+    assert search._pdf_page(str(pdf), 1, ["drivers named on this policy"], "5,000") == 3
+    assert search._pdf_page(str(pdf), 1, ["drivers named on this policy"], "58210377") == 5

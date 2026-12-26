@@ -6,7 +6,7 @@ Optional `~/.semsearch/config.json` (any subset of these keys):
 
 ```json
 {
-  "extra_roots": ["~/Notes", "~/Dropbox"],
+  "extra_roots": ["~/Notes", "~/Papers"],
   "names_only_roots": ["~/code"],
   "exclude_substrings": ["/private/", "secret"],
   "reranker": "BAAI/bge-reranker-v2-m3"
@@ -15,7 +15,7 @@ Optional `~/.semsearch/config.json` (any subset of these keys):
 
 | Key | Default | Meaning |
 |---|---|---|
-| `roots` | Documents, Desktop, Downloads, File Provider drives, iCloud Drive, Applications folders | Folders to index. Setting it **replaces** the default list. |
+| `roots` | Documents, Desktop, Downloads, File Provider drives, iCloud Drive, Applications folders | Folders to index. Setting it **replaces** the default list. A folder taken out leaves the index after two full scans at least an hour apart. If that is more than half of the index (and at least 200 entries), everything is kept, in case of a typo; `.venv/bin/python -m semsearch.indexer --full` rebuilds without it. |
 | `extra_roots` | `[]` | Added to `roots`; the easy way to add a folder. |
 | `hot_roots` | Downloads, Desktop | Rescanned every 30 min, besides the file watcher (every folder in `roots` is watched and a change is indexed within about a minute). Must also be in `roots`. |
 | `names_only_roots` | `[]` | Index file names only, never read contents. Not watched (code changes all the time): rescanned every 30 min. |
