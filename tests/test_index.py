@@ -1404,8 +1404,8 @@ def test_an_ordinary_app_word_does_not_hide_the_documents(index_env):
     (index_env / "Paper.app").mkdir()
     (index_env / "home" / "banking_app_login.md").write_text("Login screen of the banking app")
     indexer.run(workers=1)
-    found = {r["name"] for r in Searcher().search("mobile banking app login", group=False)["results"]}
-    assert {"Paper.app", "banking_app_login.md"} <= found
+    found = [r["name"] for r in Searcher().search("mobile banking app login", group=False)["results"]]
+    assert found[0] == "banking_app_login.md" and "Paper.app" in found
 
 
 @pytest.mark.parametrize("query", ["58210377", "58210377?", "確認號碼 58210377", "booking 18600", "NT$18,600", "雅玲",
