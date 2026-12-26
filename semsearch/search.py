@@ -741,11 +741,12 @@ class Searcher:
             # Only "最新的" / "latest" and words like "檔案" / "files": the newest files, by date
             fused = {f: 1.0 / (RRF_K + r) for r, f in enumerate(self.names.newest_files(kind=kind))}
         if want_types and ".app" in want_types:
-            # Apps have little text of their own, so all of them are also ranked by name and purpose
+            # Apps have little text of their own, so all of them are also ranked by name and purpose.
+            # No preference by type: the word can be part of what a document is about
             for r, f in enumerate(self._app_vector(q)):
                 if not cond or f in allowed_set:
                     fused[f] = fused.get(f, 0) + 1.0 / (RRF_K + r)
-        if want_types:
+        elif want_types:
             for fid, ext, is_dir in self.names.types(list(fused)):
                 key = "<dir>" if is_dir else ext
                 fused[fid] *= 1.6 if key in want_types else 0.6

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10 (2026-12-26)
+
+- **A document whose text has the word "app" is no longer listed below the apps.** 0.1.9 brought such documents back
+  for "clinic app requirements" or 「应用数学期末」, but often below the rows that the panel shows.
+
 ## 0.1.9 (2026-12-26)
 
 After the update, documents that older versions may have read wrongly are read again once: text
